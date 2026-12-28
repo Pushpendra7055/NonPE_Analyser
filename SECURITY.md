@@ -4,7 +4,7 @@ NonPE Analyser handles **live malware samples**. This document describes what th
 defends against, how, and what remains the analyst's responsibility.
 
 > **Run it inside a dedicated analysis VM.** Add the data folder
-> (`%LOCALAPPDATA%\NonPE_Analyser` on Windows, `~/.local/share/NonPE_Analyser` elsewhere)
+> (`%LOCALAPPDATA%\NonPE_Analyser`)
 > as an antivirus exclusion, or your AV may delete stored samples.
 
 ## Reporting a vulnerability

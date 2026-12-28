@@ -323,9 +323,7 @@ class KeyStoreError(RuntimeError):
 
 
 def _ks_dpapi(raw: bytes, protect: bool, description: str = "NonPE Analyser secrets") -> bytes:
-    """CryptProtectData / CryptUnprotectData (current Windows user); identity elsewhere."""
-    if os.name != "nt":
-        return raw
+    """CryptProtectData / CryptUnprotectData (current Windows user)."""
     import ctypes
 
     class _Blob(ctypes.Structure):
@@ -1119,8 +1117,6 @@ _CC_CREATE_NEW_CONSOLE = 0x00000010
 
 
 def _cc_flags(new_console: bool = False) -> int:
-    if os.name != "nt":
-        return 0
     return _CC_CREATE_NEW_CONSOLE if new_console else _CC_CREATE_NO_WINDOW
 
 
@@ -3608,8 +3604,7 @@ def _st_ai_login_states() -> None:
         _AI_NET.update(popen=_popen, run=_run)
         f = ai_login_start("claude_code", timeout_s=0.4)
         assert popen_args[0][0][1:] == ["auth", "login"]
-        if os.name == "nt":
-            assert popen_args[0][1]["creationflags"] == _CC_CREATE_NEW_CONSOLE
+        assert popen_args[0][1]["creationflags"] == _CC_CREATE_NEW_CONSOLE
         deadline = time.time() + 5
         while ai_login_status(f["flow_id"])["state"] == "waiting" and time.time() < deadline:
             time.sleep(0.05)
@@ -3697,10 +3692,7 @@ def _st_ai_keystore() -> None:
             assert r["ok"] and key not in json.dumps(r)
             raw = ks_store_path().read_bytes()
             assert key.encode() not in raw
-            if os.name == "nt":
-                assert raw[:4] != b'{"op', "file must be DPAPI-encrypted"
-            else:
-                assert (ks_store_path().stat().st_mode & 0o777) == 0o600
+            assert raw[:4] != b'{"op', "file must be DPAPI-encrypted"
             assert ks_get_key("openai") == key and ks_key_source("openai") == "saved"
             assert key not in json.dumps(ai_providers())
             os.environ["NPA_OPENAI_API_KEY"] = "sk-envONLYnotarealkey-zz999"

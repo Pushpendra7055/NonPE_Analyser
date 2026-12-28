@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]  # Windows-only for now
+        os: [windows-latest]
         python: ["3.11", "3.12"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -21,34 +21,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install (Windows, non-interactive)
-        if: runner.os == 'Windows'
+      - name: Install (non-interactive)
         shell: cmd
         run: install.bat /ci
-      - name: Install (Linux)
-        if: runner.os != 'Windows'
-        run: ./install.sh --ci
       - name: Verify the shipped script matches src/ parts
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv/Scripts/python; else PY=.venv/bin/python; fi
+          PY=.venv/Scripts/python
           $PY tools/build.py --out build/check/NonPE_Analyser.py
           diff -q build/check/NonPE_Analyser.py NonPE_Analyser.py
       - name: Lint
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv/Scripts/python; else PY=.venv/bin/python; fi
+          PY=.venv/Scripts/python
           $PY -m pip install -q -r requirements-dev.txt
           $PY -m ruff check NonPE_Analyser.py --select E9,F
       - name: Selftest (full regression suite)
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv/Scripts/python; else PY=.venv/bin/python; fi
+          PY=.venv/Scripts/python
           $PY NonPE_Analyser.py selftest
       - name: Playwright smoke test
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv/Scripts/python; else PY=.venv/bin/python; fi
+          PY=.venv/Scripts/python
           $PY -m playwright install --with-deps chromium
           $PY -m pytest tests -q -x
       - uses: actions/upload-artifact@v4

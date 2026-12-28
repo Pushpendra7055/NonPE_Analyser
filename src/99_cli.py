@@ -79,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     args = build_parser().parse_args(argv)
+    if os.name != "nt":
+        print("NonPE Analyser currently supports Windows only.", file=sys.stderr)
+        return 2
     if args.data_dir:
         os.environ["NPA_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
         reset_config_cache()

@@ -1591,10 +1591,10 @@ class _WebHTTPServer(http.server.ThreadingHTTPServer):
     # at once while slow clients are still connecting
     request_queue_size = 128
     # On Windows SO_REUSEADDR lets a second process steal a bound port: never use it.
-    allow_reuse_address = os.name != "nt"
+    allow_reuse_address = False
 
     def server_bind(self) -> None:
-        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             with contextlib.suppress(OSError):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()

@@ -148,8 +148,7 @@ def cyberchef_bake(recipe: list | str, data: bytes, timeout_s: float = 30, memor
         argv = [node, f"--max-old-space-size={int(memory_mb)}", str(driver)]
         kw: dict[str, Any] = {"input": payload, "capture_output": True, "timeout": timeout_s,
                               "cwd": str(cwd), "env": _cc_env()}
-        if os.name == "nt":
-            kw["creationflags"] = 0x08000000
+        kw["creationflags"] = 0x08000000
         try:
             proc = subprocess.run(argv, **kw)
         except subprocess.TimeoutExpired:

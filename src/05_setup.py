@@ -80,8 +80,7 @@ def _version_of(exe: str, args: list[str], timeout: int = 15) -> str | None:
     try:
         kw: dict[str, Any] = {"capture_output": True, "timeout": timeout, "text": True,
                               "errors": "replace", "stdin": subprocess.DEVNULL}
-        if os.name == "nt":
-            kw["creationflags"] = 0x08000000
+        kw["creationflags"] = 0x08000000
         r = subprocess.run([exe, *args], **kw)
         out = (r.stdout or r.stderr or "").strip().splitlines()
         return out[0][:120] if out else None

@@ -347,8 +347,7 @@ def _sbx_run_quiet(argv: list[str], timeout: int = 30, stdin: bytes | None = Non
         kw["stdin"] = subprocess.DEVNULL
     else:
         kw["input"] = stdin
-    if os.name == "nt":
-        kw["creationflags"] = 0x08000000
+    kw["creationflags"] = 0x08000000
     try:
         return subprocess.run(argv, **kw)
     except (OSError, subprocess.SubprocessError):
@@ -425,8 +424,7 @@ def _sbx_iex_env(cfg: dict | None = None) -> dict[str, str]:
 def _sbx_exec(cmd: list[str], stdin: bytes, timeout: float, max_out: int = _SBX_MAX_OUTPUT) -> tuple[bytes, bool]:
     """Run the container, feed stdin, read at most ``max_out`` bytes; (stdout, timed_out)."""
     kw: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-    if os.name == "nt":
-        kw["creationflags"] = 0x08000000
+    kw["creationflags"] = 0x08000000
     proc = subprocess.Popen(cmd, **kw)
     chunks: list[bytes] = []
 

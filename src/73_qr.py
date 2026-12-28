@@ -928,7 +928,7 @@ def _qr_ocr_engine() -> tuple[Any, str]:
         cfg = load_config().get("tool_paths", {}).get("tesseract")
         if cfg and Path(cfg).is_file():
             pt.pytesseract.tesseract_cmd = cfg
-        elif os.name == "nt" and not shutil.which("tesseract"):
+        elif not shutil.which("tesseract"):
             for cand in (r"%ProgramFiles%\Tesseract-OCR\tesseract.exe",
                          r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"):
                 cand = os.path.expandvars(cand)

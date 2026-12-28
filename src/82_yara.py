@@ -3981,8 +3981,7 @@ def _yara_st_clean() -> None:
     st = _yara_st_state()
     corpus = _yara_clean_corpus()
     assert any(n.startswith("synthetic/") for n, _d in corpus)
-    if os.name == "nt":
-        assert any(not n.startswith("synthetic/") for n, _d in corpus), "no Windows clean files found"
+    assert any(not n.startswith("synthetic/") for n, _d in corpus), "no Windows clean files found"
     idx = _yara_index_load()
     ids = {r["id"] for t in st["techs"].values() for b in t["builds"] for r in b}
     ids |= {f.get("latest") for k, f in idx["families"].items()

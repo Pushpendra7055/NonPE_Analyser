@@ -153,11 +153,8 @@ def data_dir() -> Path:
     env = os.environ.get("NPA_DATA_DIR")
     if env:
         return Path(env).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / APP_SLUG
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return (Path(xdg) if xdg else Path.home() / ".local" / "share") / APP_SLUG
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / APP_SLUG
 
 
 DATA_SUBDIRS = ("samples", "payloads", "recipes", "reports", "logs", "rules",
@@ -490,7 +487,7 @@ def is_network_path(path: str | os.PathLike) -> bool:
         return True
     if re.match(r"(?i)^[a-z]+://", s):
         return True
-    if os.name == "nt" and re.match(r"(?i)^[a-z]:", s):
+    if re.match(r"(?i)^[a-z]:", s):
         with contextlib.suppress(Exception):
             import ctypes
             if ctypes.windll.kernel32.GetDriveTypeW(s[:2] + "\\") == 4:   # DRIVE_REMOTE
@@ -1233,14 +1230,14 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
     """Run ``python NonPE_Analyser.py <internal_args>`` isolated.
 
     The child gets ``stdin`` only, a sanitised environment, an empty temp cwd, a
-    memory cap (Job Object on Windows, RLIMIT_AS on POSIX), a timeout, and is
+    memory cap (Windows Job Object), a timeout, and is
     expected to call :func:`block_network_in_this_process` first.  Returns
     ``(returncode, stdout, stderr)``; returncode -9 means timeout.
     """
     cwd = tempfile.mkdtemp(prefix="npa_child_")
     exe = sys.executable
     env = _child_env()
-    if os.name == "nt" and sys.prefix != sys.base_prefix:
+    if sys.prefix != sys.base_prefix:
         # A venv python.exe on Windows is a launcher that spawns the real
         # interpreter, which the Job Object's ActiveProcessLimit=1 forbids.
         # Start the base interpreter directly and point it at the venv.
@@ -1251,22 +1248,12 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
     argv = [exe, "-I", str(SCRIPT_PATH), *internal_args]
     kwargs: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                               "stderr": subprocess.PIPE, "cwd": cwd, "env": env}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-    else:
-        def _limits() -> None:  # pragma: no cover - POSIX only
-            import resource
-            lim = mem_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
-            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
-            os.setsid()
-        kwargs["preexec_fn"] = _limits
+    kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     job = None
     try:
         proc = subprocess.Popen(argv, **kwargs)
-        if os.name == "nt":
-            with contextlib.suppress(Exception):
-                job = _apply_windows_job_limits(proc, mem_mb)
+        with contextlib.suppress(Exception):
+            job = _apply_windows_job_limits(proc, mem_mb)
         try:
             out, err = proc.communicate(stdin, timeout=timeout_s)
             return proc.returncode, out, err
@@ -1275,7 +1262,7 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
             out, err = proc.communicate()
             return -9, out, err + b"\n[timeout]"
     finally:
-        if job and os.name == "nt":
+        if job:
             import ctypes
             ctypes.WinDLL("kernel32").CloseHandle(job)
         shutil.rmtree(cwd, ignore_errors=True)
@@ -1369,8 +1356,7 @@ def _version_of(exe: str, args: list[str], timeout: int = 15) -> str | None:
     try:
         kw: dict[str, Any] = {"capture_output": True, "timeout": timeout, "text": True,
                               "errors": "replace", "stdin": subprocess.DEVNULL}
-        if os.name == "nt":
-            kw["creationflags"] = 0x08000000
+        kw["creationflags"] = 0x08000000
         r = subprocess.run([exe, *args], **kw)
         out = (r.stdout or r.stderr or "").strip().splitlines()
         return out[0][:120] if out else None
@@ -5297,8 +5283,7 @@ def cyberchef_bake(recipe: list | str, data: bytes, timeout_s: float = 30, memor
         argv = [node, f"--max-old-space-size={int(memory_mb)}", str(driver)]
         kw: dict[str, Any] = {"input": payload, "capture_output": True, "timeout": timeout_s,
                               "cwd": str(cwd), "env": _cc_env()}
-        if os.name == "nt":
-            kw["creationflags"] = 0x08000000
+        kw["creationflags"] = 0x08000000
         try:
             proc = subprocess.run(argv, **kw)
         except subprocess.TimeoutExpired:
@@ -18839,8 +18824,7 @@ def _sbx_run_quiet(argv: list[str], timeout: int = 30, stdin: bytes | None = Non
         kw["stdin"] = subprocess.DEVNULL
     else:
         kw["input"] = stdin
-    if os.name == "nt":
-        kw["creationflags"] = 0x08000000
+    kw["creationflags"] = 0x08000000
     try:
         return subprocess.run(argv, **kw)
     except (OSError, subprocess.SubprocessError):
@@ -18917,8 +18901,7 @@ def _sbx_iex_env(cfg: dict | None = None) -> dict[str, str]:
 def _sbx_exec(cmd: list[str], stdin: bytes, timeout: float, max_out: int = _SBX_MAX_OUTPUT) -> tuple[bytes, bool]:
     """Run the container, feed stdin, read at most ``max_out`` bytes; (stdout, timed_out)."""
     kw: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-    if os.name == "nt":
-        kw["creationflags"] = 0x08000000
+    kw["creationflags"] = 0x08000000
     proc = subprocess.Popen(cmd, **kw)
     chunks: list[bytes] = []
 
@@ -30658,7 +30641,7 @@ def _qr_ocr_engine() -> tuple[Any, str]:
         cfg = load_config().get("tool_paths", {}).get("tesseract")
         if cfg and Path(cfg).is_file():
             pt.pytesseract.tesseract_cmd = cfg
-        elif os.name == "nt" and not shutil.which("tesseract"):
+        elif not shutil.which("tesseract"):
             for cand in (r"%ProgramFiles%\Tesseract-OCR\tesseract.exe",
                          r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"):
                 cand = os.path.expandvars(cand)
@@ -39451,8 +39434,7 @@ def _yara_st_clean() -> None:
     st = _yara_st_state()
     corpus = _yara_clean_corpus()
     assert any(n.startswith("synthetic/") for n, _d in corpus)
-    if os.name == "nt":
-        assert any(not n.startswith("synthetic/") for n, _d in corpus), "no Windows clean files found"
+    assert any(not n.startswith("synthetic/") for n, _d in corpus), "no Windows clean files found"
     idx = _yara_index_load()
     ids = {r["id"] for t in st["techs"].values() for b in t["builds"] for r in b}
     ids |= {f.get("latest") for k, f in idx["families"].items()
@@ -40107,9 +40089,7 @@ class KeyStoreError(RuntimeError):
 
 
 def _ks_dpapi(raw: bytes, protect: bool, description: str = "NonPE Analyser secrets") -> bytes:
-    """CryptProtectData / CryptUnprotectData (current Windows user); identity elsewhere."""
-    if os.name != "nt":
-        return raw
+    """CryptProtectData / CryptUnprotectData (current Windows user)."""
     import ctypes
 
     class _Blob(ctypes.Structure):
@@ -40903,8 +40883,6 @@ _CC_CREATE_NEW_CONSOLE = 0x00000010
 
 
 def _cc_flags(new_console: bool = False) -> int:
-    if os.name != "nt":
-        return 0
     return _CC_CREATE_NEW_CONSOLE if new_console else _CC_CREATE_NO_WINDOW
 
 
@@ -43392,8 +43370,7 @@ def _st_ai_login_states() -> None:
         _AI_NET.update(popen=_popen, run=_run)
         f = ai_login_start("claude_code", timeout_s=0.4)
         assert popen_args[0][0][1:] == ["auth", "login"]
-        if os.name == "nt":
-            assert popen_args[0][1]["creationflags"] == _CC_CREATE_NEW_CONSOLE
+        assert popen_args[0][1]["creationflags"] == _CC_CREATE_NEW_CONSOLE
         deadline = time.time() + 5
         while ai_login_status(f["flow_id"])["state"] == "waiting" and time.time() < deadline:
             time.sleep(0.05)
@@ -43481,10 +43458,7 @@ def _st_ai_keystore() -> None:
             assert r["ok"] and key not in json.dumps(r)
             raw = ks_store_path().read_bytes()
             assert key.encode() not in raw
-            if os.name == "nt":
-                assert raw[:4] != b'{"op', "file must be DPAPI-encrypted"
-            else:
-                assert (ks_store_path().stat().st_mode & 0o777) == 0o600
+            assert raw[:4] != b'{"op', "file must be DPAPI-encrypted"
             assert ks_get_key("openai") == key and ks_key_source("openai") == "saved"
             assert key not in json.dumps(ai_providers())
             os.environ["NPA_OPENAI_API_KEY"] = "sk-envONLYnotarealkey-zz999"
@@ -45903,10 +45877,10 @@ class _WebHTTPServer(http.server.ThreadingHTTPServer):
     # at once while slow clients are still connecting
     request_queue_size = 128
     # On Windows SO_REUSEADDR lets a second process steal a bound port: never use it.
-    allow_reuse_address = os.name != "nt"
+    allow_reuse_address = False
 
     def server_bind(self) -> None:
-        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             with contextlib.suppress(OSError):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
@@ -48643,6 +48617,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     args = build_parser().parse_args(argv)
+    if os.name != "nt":
+        print("NonPE Analyser currently supports Windows only.", file=sys.stderr)
+        return 2
     if args.data_dir:
         os.environ["NPA_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
         reset_config_cache()

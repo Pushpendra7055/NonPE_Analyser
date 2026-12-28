@@ -152,11 +152,8 @@ def data_dir() -> Path:
     env = os.environ.get("NPA_DATA_DIR")
     if env:
         return Path(env).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / APP_SLUG
-    xdg = os.environ.get("XDG_DATA_HOME")
-    return (Path(xdg) if xdg else Path.home() / ".local" / "share") / APP_SLUG
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / APP_SLUG
 
 
 DATA_SUBDIRS = ("samples", "payloads", "recipes", "reports", "logs", "rules",
@@ -489,7 +486,7 @@ def is_network_path(path: str | os.PathLike) -> bool:
         return True
     if re.match(r"(?i)^[a-z]+://", s):
         return True
-    if os.name == "nt" and re.match(r"(?i)^[a-z]:", s):
+    if re.match(r"(?i)^[a-z]:", s):
         with contextlib.suppress(Exception):
             import ctypes
             if ctypes.windll.kernel32.GetDriveTypeW(s[:2] + "\\") == 4:   # DRIVE_REMOTE
@@ -1232,14 +1229,14 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
     """Run ``python NonPE_Analyser.py <internal_args>`` isolated.
 
     The child gets ``stdin`` only, a sanitised environment, an empty temp cwd, a
-    memory cap (Job Object on Windows, RLIMIT_AS on POSIX), a timeout, and is
+    memory cap (Windows Job Object), a timeout, and is
     expected to call :func:`block_network_in_this_process` first.  Returns
     ``(returncode, stdout, stderr)``; returncode -9 means timeout.
     """
     cwd = tempfile.mkdtemp(prefix="npa_child_")
     exe = sys.executable
     env = _child_env()
-    if os.name == "nt" and sys.prefix != sys.base_prefix:
+    if sys.prefix != sys.base_prefix:
         # A venv python.exe on Windows is a launcher that spawns the real
         # interpreter, which the Job Object's ActiveProcessLimit=1 forbids.
         # Start the base interpreter directly and point it at the venv.
@@ -1250,22 +1247,12 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
     argv = [exe, "-I", str(SCRIPT_PATH), *internal_args]
     kwargs: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                               "stderr": subprocess.PIPE, "cwd": cwd, "env": env}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-    else:
-        def _limits() -> None:  # pragma: no cover - POSIX only
-            import resource
-            lim = mem_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
-            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
-            os.setsid()
-        kwargs["preexec_fn"] = _limits
+    kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     job = None
     try:
         proc = subprocess.Popen(argv, **kwargs)
-        if os.name == "nt":
-            with contextlib.suppress(Exception):
-                job = _apply_windows_job_limits(proc, mem_mb)
+        with contextlib.suppress(Exception):
+            job = _apply_windows_job_limits(proc, mem_mb)
         try:
             out, err = proc.communicate(stdin, timeout=timeout_s)
             return proc.returncode, out, err
@@ -1274,7 +1261,7 @@ def run_isolated(internal_args: list[str], stdin: bytes, timeout_s: int, mem_mb:
             out, err = proc.communicate()
             return -9, out, err + b"\n[timeout]"
     finally:
-        if job and os.name == "nt":
+        if job:
             import ctypes
             ctypes.WinDLL("kernel32").CloseHandle(job)
         shutil.rmtree(cwd, ignore_errors=True)

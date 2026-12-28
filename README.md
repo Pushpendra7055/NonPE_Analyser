@@ -60,10 +60,10 @@ regression-tested and shareable as packs.
    (no admin rights, no C compiler) and prints the status of the optional tools.
 3. Double-click **`start.bat`**. Your browser opens `http://127.0.0.1:8765`.
 
-Linux/macOS: `./install.sh` then `./start.sh`.
+NonPE Analyser currently runs on **Windows only**.
 
-> **Use an analysis VM.** Add the data folder (`%LOCALAPPDATA%\NonPE_Analyser`, or
-> `~/.local/share/NonPE_Analyser`) as an antivirus exclusion. Samples are stored
+> **Use an analysis VM.** Add the data folder (`%LOCALAPPDATA%\NonPE_Analyser`) as an antivirus
+> exclusion. Samples are stored
 > AES-wrapped, but your AV may still react to payload dumps or exports.
 
 ## Optional tools (detected automatically, never required)

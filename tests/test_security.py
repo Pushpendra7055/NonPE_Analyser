@@ -407,13 +407,12 @@ def test_folder_scan_does_not_follow_links(npa: Any, client: Any, tmp_path: Path
         made += 1
     except (OSError, NotImplementedError):
         pass
-    if os.name == "nt":
-        try:
-            import _winapi
-            _winapi.CreateJunction(str(outside), str(scan / "junction"))
-            made += 1
-        except (OSError, AttributeError, ImportError):
-            pass
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(scan / "junction"))
+        made += 1
+    except (OSError, AttributeError, ImportError):
+        pass
     if not made:
         pytest.skip("cannot create symlinks or junctions here")
     st, res = client.json("POST", "/api/yara/test-folder", {"folder": str(scan), "rule_text": RULE})
