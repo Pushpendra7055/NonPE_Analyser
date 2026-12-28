@@ -3,6 +3,37 @@
 All notable changes to NonPE Analyser are documented here (Keep a Changelog format,
 semantic versioning).
 
+## [1.1.0] - 2026-12-28
+### Fixed detection gaps found on a second batch of 18 real samples
+Static, AI off, nothing executed. Verdicts on the batch went from 3/18 to 18/18 correct.
+- PowerShell: numeric-array character loops (`[char]([int64]$a[$i]+K)`, `-bxor`, any names)
+  are folded and inlined; new `ps-word-dict` engine decodes 16-word (nibble) and 256-word
+  dictionary encodings; `ScriptBlock` creation via `CreateDelegate`/`GetMethod('Create')` is
+  dynamic execution.
+- VBScript emulator: virtual clock (`Sleep` advances `Timer`/`Now`), realistic WMI results
+  (process list, computer system, AV, disks) with simple WHERE filtering, `GetRef`,
+  `Shell.Application` zip extraction, faster tokenizing of padded scripts; static fallbacks for
+  XOR-with-difference-key arrays and filler-string stripping.
+- JScript emulator: WSH `Error(number, description)` semantics; parent globals are replayed for
+  eval'd stages; garbage evals of decrypted fake responses are dropped; runtime-fetched next
+  stages are marked as remote, not undecoded.
+- Documents: Windows Installer (MSI/MSP/MST) parser with custom-action decoding, Binary/CAB
+  extraction and MSI findings; cabinet extractor (stored/MSZIP); VBA that builds a hidden
+  Excel 4.0 macro sheet is reconstructed and emulated; localized XLM function names
+  (IT/DE/FR/ES/PT); `Worksheet_*` handlers are event handlers, not auto-exec; cell hyperlinks are
+  no longer macro network indicators.
+- Triage: VBScript that embeds cmd text in string literals is no longer labelled Batch; .NET
+  static calls and runtime-key crypto no longer count as unresolved obfuscation.
+- Batch: `cmd /V/D/c` flags, single process command lines, `set /p ... <nul > f.vbs` drops.
+- IOC: no dot-less hosts (`https://off`), XML namespace hosts dropped, certificate/CRL/DoH hosts
+  suppressed for PE layers, compacting of very large texts.
+- Verdict: new findings for in-memory shellcode execution, download-decrypt-execute, Add-Type
+  P/Invoke, hidden console, fake GUI lure, `script:` moniker, anti-sandbox (T1497), artifact
+  cleanup, staging in `C:\Users\Public`, portable Python runtime, dropper skeleton, RMM
+  installer, download + LOLBin execute, script drops and executes a PE.
+- Known limitations: very large padded scripts are still slow (~2.5 min for 19 MB); MSI samples
+  get a generic family label.
+
 ## [1.0.0] - 2026-12-28
 ### Hardened against real-world samples (pre-release validation)
 Validated on ~110 real in-the-wild non-PE samples (static, AI off, nothing executed); fixes:

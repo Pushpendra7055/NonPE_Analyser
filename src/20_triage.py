@@ -46,6 +46,27 @@ def _tri_head_text(data: bytes, n: int = 8192) -> str:
 
 # --- binary formats ----------------------------------------------------------
 
+#: root-storage CLSIDs of Windows Installer database / patch / transform files
+_TRI_MSI_CLSIDS = {uuid.UUID("000C1084-0000-0000-C000-000000000046").bytes_le: "msi",
+                   uuid.UUID("000C1086-0000-0000-C000-000000000046").bytes_le: "msp",
+                   uuid.UUID("000C1082-0000-0000-C000-000000000046").bytes_le: "mst"}
+
+
+def _tri_ole_root_clsid(data: bytes) -> bytes | None:
+    """CLSID of the OLE2 root directory entry (None when the header is malformed)."""
+    try:
+        shift = struct.unpack_from("<H", data, 0x1E)[0]
+        if not 7 <= shift <= 16:
+            return None
+        sid = struct.unpack_from("<I", data, 0x30)[0]
+        off = (sid + 1) << shift
+        if sid >= 0xFFFFFFFA or off + 0x60 > len(data):
+            return None
+        return data[off + 0x50: off + 0x60]
+    except struct.error:
+        return None
+
+
 @detector("ole2", priority=10)
 def _tri_detect_ole(data: bytes, filename: str = "") -> dict | None:
     """OLE2 compound file; MSG when ``__substg1.0_`` streams exist."""
@@ -55,6 +76,12 @@ def _tri_detect_ole(data: bytes, filename: str = "") -> dict | None:
     if "__substg1.0_".encode("utf-16-le") in head or "__properties_version1.0".encode(
             "utf-16-le") in head:
         return {"kind": "msg", "lang": None, "confidence": 0.97, "detail": "Outlook MSG (OLE2)"}
+    msi = _tri_ole_root_clsid(data)
+    if msi in _TRI_MSI_CLSIDS:
+        ext = _TRI_MSI_CLSIDS[msi]
+        return {"kind": "ole", "lang": None, "confidence": 0.96, "subtype": ext,
+                "detail": f"Windows Installer {'package' if ext == 'msi' else 'patch' if ext == 'msp' else 'transform'}"
+                          f" (.{ext})"}
     sub = "ole"
     for stream, name in (("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"),
                          ("PowerPoint Document", "ppt"), ("EncryptedPackage", "encrypted-ooxml"),
@@ -478,6 +505,9 @@ _TRI_LANG_FEATURES: dict[str, list[tuple[re.Pattern, float]]] = {
         (_tri_rx(r"^[ \t]*(?:Wend|Loop|Next)\b"), 1.0),
         (_tri_rx(r"\"\s*&\s*\w|\w\s*&\s*\""), 1.0),
         (_tri_rx(r"^[ \t]*'.*$|^[ \t]*Rem\s"), 0.5),
+        # identifier = "string" statements (also ':'-separated on one line); batch needs `set`
+        (_tri_rx(r"(?:^|:)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*\"(?:[^\"\r\n]|\"\")*\"[ \t]*(?::|$)"), 2.0),
+        (_tri_rx(r"\)\s*\.(?:Run|Exec|ShellExecute|RegWrite)\b\s*[(\"]?"), 2.0),
     ],
     "vba": [
         (_tri_rx(r"^[ \t]*Attribute\s+VB_\w+"), 5.0),
@@ -522,6 +552,22 @@ _TRI_LANG_FEATURES: dict[str, list[tuple[re.Pattern, float]]] = {
 }
 
 
+_TRI_VBS_STR = re.compile(r'"(?:[^"\r\n]|"")*"')
+_TRI_VBS_SYNTAX = (
+    re.compile(r"(?:^|:)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*\"", re.M),          # x = "..."
+    re.compile(r"\"[ \t]*&[ \t]*[A-Za-z_]\w*[ \t]*&[ \t]*\""),               # "a" & x & "b"
+    re.compile(r"\bCreateObject\s*\(", re.I),
+    re.compile(r"\)\s*\.(?:Run|Exec)\b|^[ \t]*Set\s+\w+\s*=", re.I | re.M),
+    re.compile(r"^[ \t]*(?:Dim|Sub|Function|End\s+(?:If|Sub|Function))\b", re.I | re.M),
+)
+
+
+def _tri_vbs_syntax(text: str) -> int:
+    """Number of distinct VBScript syntax traits outside of what batch can express."""
+    t = text[:262144]
+    return sum(1 for rx in _TRI_VBS_SYNTAX if rx.search(t))
+
+
 def _tri_lang_scores(text: str) -> dict[str, float]:
     if len(text) > 262144:
         # code after a huge comment / data block (padding droppers): sample head and tail,
@@ -540,6 +586,16 @@ def _tri_lang_scores(text: str) -> dict[str, float]:
             if n:
                 s += w * (1.0 + math.log2(n))
         scores[lang] = s
+    # VBScript that builds a cmd line: batch tokens (set/&&/cmd /c/%var%) living only inside VBS
+    # string literals must not outvote the VBS syntax around them
+    if scores.get("vbscript", 0) > 0 and scores.get("batch", 0) > 0 and _tri_vbs_syntax(t) >= 2:
+        stripped = _TRI_VBS_STR.sub('""', t)
+        sb = 0.0
+        for rx, w in _TRI_LANG_FEATURES["batch"]:
+            n = len(rx.findall(stripped)[:50])
+            if n:
+                sb += w * (1.0 + math.log2(n))
+        scores["batch"] = min(scores["batch"], sb)
     # VBA shares the VBScript feature set
     if scores.get("vba", 0) > 0:
         scores["vba"] += 0.5 * scores.get("vbscript", 0)
@@ -764,6 +820,13 @@ _TRI_FP_LEVEL = {
 }
 
 
+_TRI_NET_STATIC = re.compile(r"\[(?:System\.)?[A-Za-z_][\w.]{0,60}(?:\[\])?\]::[A-Za-z_]\w*")
+#: crypto / compression primitives: obfuscation only when they work on embedded data
+_TRI_CRYPTO_FPS = {"inline_aes", "inline_rc4", "xor_loop", "inline_gzip"}
+_TRI_DATA_FPS = {"base64_blob", "hex_blob", "decimal_array", "high_entropy_strings", "ps_encoded_command",
+                 "ps_securestring_key", "vbe_encoded"}
+
+
 def obfuscation_measure(text: str, fps: list[dict], ent: float, lang: str | None) -> dict:
     """Weighted fingerprint-hit count per level.
 
@@ -777,6 +840,10 @@ def obfuscation_measure(text: str, fps: list[dict], ent: float, lang: str | None
         levels[f"L{_TRI_FP_LEVEL.get(f['id'], 2)}"] += w
     s = sum(levels.values())
     t = text[:262144]
+    if t and "]::" in t:
+        # plain .NET static calls ([IntPtr]::Zero, [Array]::Copy) are punctuation-heavy but
+        # not obfuscation: count them as one word each
+        t = _TRI_NET_STATIC.sub("Static", t)
     if t:
         letters = sum(ch.isalpha() for ch in t)
         spaces = sum(ch.isspace() for ch in t)
@@ -843,6 +910,7 @@ def triage(data: bytes, filename: str = "") -> dict:
     enc: list[str] = []
     score = 0.0
     measure = {"score": 0.0, "raw": 0.0, "levels": {"L1": 0.0, "L2": 0.0, "L3": 0.0}}
+    crypto_runtime = False
     if kind == "script" or (kind in ("binary", "unknown") and pr > 0.7):
         text = decode_text(data[: LIMITS["max_regex_input"]])
         if lang == "powershell":
@@ -857,9 +925,16 @@ def triage(data: bytes, filename: str = "") -> dict:
             fps.append({"id": "utf16le_text", "name": "UTF-16LE text", "technique": "UTF-16LE encoding",
                         "count": 1})
         enc = _tri_encodings(data, text, fps)
-        measure = obfuscation_measure(text, fps, entropy(text[: 1 << 20].encode("utf-8", "replace")),
-                                      lang)
+        tent = entropy(text[: 1 << 20].encode("utf-8", "replace"))
+        measure = obfuscation_measure(text, fps, tent, lang)
         score = measure["score"]
+        ids = {f["id"] for f in fps}
+        if ids & _TRI_CRYPTO_FPS and not ids & _TRI_DATA_FPS and score >= 0.35:
+            # AES/XOR/GZip over data fetched at runtime (no embedded ciphertext): the code
+            # itself is readable, so it is not an undecoded obfuscated layer
+            rest = obfuscation_measure(text, [f for f in fps if f["id"] not in _TRI_CRYPTO_FPS], tent, lang)
+            if rest["score"] < 0.35:
+                crypto_runtime = True
     elif kind == "binary" and ent > 7.2:
         enc = ["high_entropy"]
     out = {
@@ -867,7 +942,8 @@ def triage(data: bytes, filename: str = "") -> dict:
         "detail": best.get("detail", ""), "subtype": best.get("subtype"),
         "detector": best.get("detector"),
         "encodings": enc, "fingerprints": fps, "entropy": round(ent, 3),
-        "printable_ratio": round(pr, 3), "obfuscated": score >= 0.35,
+        "printable_ratio": round(pr, 3), "obfuscated": score >= 0.35 and not crypto_runtime,
+        "crypto_on_runtime_data": crypto_runtime,
         "obfuscation_score": score, "obfuscation_raw": measure["raw"],
         "obfuscation_levels": measure["levels"], "magic": data[:16].hex(), "size": len(data),
     }
@@ -903,6 +979,12 @@ def _st_triage_binary() -> None:
     def k(data: bytes) -> dict:
         return triage(data, "x.txt")       # wrong extension on purpose
     assert k(_TRI_OLE_MAGIC + b"\x00" * 600 + "WordDocument".encode("utf-16-le"))["kind"] == "ole"
+    msi = bytearray(_TRI_OLE_MAGIC + b"\x00" * (1024 - 8))
+    struct.pack_into("<H", msi, 0x1E, 9)
+    struct.pack_into("<I", msi, 0x30, 0)
+    msi[512 + 0x50:512 + 0x60] = uuid.UUID("000C1084-0000-0000-C000-000000000046").bytes_le
+    t = k(bytes(msi))
+    assert t["kind"] == "ole" and t["subtype"] == "msi" and "Windows Installer package" in t["detail"], t
     msg = _TRI_OLE_MAGIC + b"\x00" * 600 + "__substg1.0_0037001F".encode("utf-16-le")
     assert k(msg)["kind"] == "msg"
     docm = _tri_mk_zip({"[Content_Types].xml": _tri_ct(
@@ -1022,3 +1104,17 @@ def _st_tri_ps_long_vars() -> None:
     assert t["lang"] == "powershell", t["lang"]
     assert "base64_blob" not in {f["id"] for f in t["fingerprints"]}, t["fingerprints"]
     assert not t["obfuscated"], t
+
+
+@selftest("triage: VBScript building a cmd line is VBScript, not batch", "pipeline")
+def _st_tri_vbs_vs_batch() -> None:
+    vbs = ('a1 = "cript.Sh": b2 = "ell": CreateObject("WS" & a1 & b2).Run "cmd /V /D /c ""set x=hello'
+           '&&set y=wor&&echo !x! %y%ld&&start cmd /c echo done"" ", 0, False\n')
+    t = triage(vbs.encode())
+    assert t["lang"] == "vbscript", (t["lang"], _tri_lang_scores(vbs))
+    assert triage(b'@echo off\nset a=hello\nset b=x\ncmd /c "echo %a%&&echo %b%"\n')["lang"] == "batch"
+    # AES over data fetched at runtime (no embedded ciphertext) is not undecoded obfuscation
+    ps = ("$a = [Security.Cryptography.Aes]::Create()\n$d = $a.CreateDecryptor().TransformFinalBlock($b, 0, $n)\n"
+          "[IntPtr]::Zero; [Array]::Copy($d, $e, 4); Write-Host \"hello\"\n")
+    t = triage(ps.encode())
+    assert not t["obfuscated"] and t["crypto_on_runtime_data"], t

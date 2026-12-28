@@ -131,6 +131,7 @@ class _BatState:
         self.notes: list[str] = []
         self.ps_extra: list[str] = []    # PowerShell fed through stdin (echo ... | powershell -)
         self.out_chars = 0
+        self.files: list[tuple[str, str]] = []   # (path, text) written by echo/set /p > script file
 
     def tech(self, name: str) -> None:
         if name not in self.techniques:
@@ -332,6 +333,9 @@ def _bat_carets(text: str, st: _BatState) -> str:
     return "".join(out)
 
 
+_BAT_BLOCK_OPEN = re.compile(r"(?is)^\s*@?\s*$|^\s*@?\s*(?:if|for)\b|.*\b(?:do|else)\s*$")
+
+
 def _bat_split_commands(line: str) -> list[str]:
     """Split on ``&``, ``&&``, ``||`` outside quotes, parentheses and caret escapes."""
     parts: list[str] = []
@@ -347,8 +351,8 @@ def _bat_split_commands(line: str) -> list[str]:
             continue
         if c == '"':
             q = not q
-        elif not q and c == "(":
-            depth += 1
+        elif not q and c == "(" and (depth or _BAT_BLOCK_OPEN.match("".join(cur))):
+            depth += 1                # a block only where a command / IF / FOR body starts
         elif not q and c == ")" and depth:
             depth -= 1
         elif not q and depth == 0 and c in "&|":
@@ -694,12 +698,38 @@ def _bat_if(cmd: str, st: _BatState) -> bool | str:
     return jump[0] if jump else True
 
 
+_BAT_PCT_REF = re.compile(r"%([^%\s:=]{1,64})(:[^%\r\n]{1,200})?%")
+
+
+def _bat_same_line_vars(cmd: str, st: _BatState) -> str:
+    """``cmd /c "set a=..&&echo %a:x=%"``: cmd expands the whole line before the SET
+    runs, but droppers chain several ``cmd`` levels so the reference resolves in the
+    next one.  For analysis, resolve references to variables set earlier on the same
+    line once they are defined (outer-level ``%`` already ran and left them literal)."""
+    if "%" not in cmd or not st.cmdline_mode:
+        return cmd
+
+    def rep(m: re.Match) -> str:
+        val = st.env.get(m.group(1))
+        if val is None or m.group(1).lower() in {k.lower() for k in _BAT_DEFAULT_ENV}:
+            return m.group(0)
+        st.tech("Same-line variable resolution (chained cmd)")
+        if m.group(2):
+            r = _bat_modify(val, m.group(2)[1:], st)
+            return r if r is not None else m.group(0)
+        return val
+    return _BAT_PCT_REF.sub(rep, cmd)
+
+
 def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
     """Execute (model) one command; returns a goto/call target or None."""
     st.steps += 1
     if st.steps > _BAT_MAX_STEPS:
         return None
-    cmd = _bat_carets(cmd, st).lstrip().rstrip("\r\n")      # phase 2
+    if st.cmdline_mode and st.depth == 0 and _BAT_CMDLINE_RX.match(cmd):
+        cmd = cmd.lstrip().rstrip("\r\n")    # process command line: the child cmd parses the carets
+    else:
+        cmd = _bat_carets(cmd, st).lstrip().rstrip("\r\n")      # phase 2
     head = cmd.lstrip("@").lstrip()[:4].lower()
     if head.startswith("("):
         pass                     # block: phase 5 runs per command inside it
@@ -729,6 +759,11 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
     m = re.match(r'(?is)^set\s*/p\s+"?([^=]+)=', core)
     if m:
         st.env.set(m.group(1), "")
+        if re.search(r"(?i)<\s*nul\b|>", core):
+            # `set /p x="text" <nul > file` writes the prompt text (echo without newline)
+            st.tech("SET /P prompt written to a file")
+            st.emit(("@" if echo_off else "") + core.rstrip())
+            _bat_note_file(core, st)
         return None
     m = re.match(r'(?is)^set\s+"([^=]+)=(.*)"[^"]*$', core) or re.match(r'(?is)^set\s+([^"=\s][^=]*)=(.*)$', core)
     if m:
@@ -773,7 +808,7 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         if r:
             return None
     m = re.match(r'(?is)^(?:start\s+(?:/\w+\s+)*(?:"[^"]*"\s+)?)?(?:"?(?:%\w+%|[\w:\\. ()-]*\\)?cmd(?:\.exe)?"?)'
-                 r'\s+(?P<flags>(?:/[a-z](?::\w+)?\s+)*)/[ck]\s*(?P<rest>.+)$', core)
+                 r'\s*(?P<flags>(?:/[a-z](?::\w+)?\s*)*?)/[ck]\s*(?P<rest>.+)$', core)
     if m and st.depth < 6:
         rest = _bat_unph(m.group("rest")).strip()
         if rest.startswith('"') and rest.endswith('"') and len(rest) > 1:
@@ -781,12 +816,15 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         st.tech("Nested cmd /c command")
         sub = _BatState(cmdline_mode=True)
         sub.env, sub.depth = st.env, st.depth + 1
-        sub.delayed = "/v:on" in m.group("flags").lower() or st.delayed
+        flags = m.group("flags").lower().replace(" ", "")
+        sub.delayed = bool(re.search(r"/v(?::on)?(?:/|$)", flags)) or st.delayed
         sub.steps = st.steps
         sub.branches, sub.notes, sub.ps_extra = st.branches, st.notes, st.ps_extra
+        sub.files = st.files
         before = len(st.out)
         expanded = _bat_expand_percent(rest, sub)
         for c in _bat_split_commands(expanded):
+            c = _bat_same_line_vars(c, sub)
             _bat_exec(c, sub, from_block=True)
         st.out.extend(sub.out)
         for t in sub.techniques:
@@ -801,8 +839,33 @@ def _bat_exec(cmd: str, st: _BatState, from_block: bool = False) -> str | None:
         return "exit"
     if re.search(r"(?i)(?:powershell|pwsh)", core):
         core = _bat_ps_handoff(_bat_unph(core), st)
+    if re.match(r"(?i)echo[ .]", core):
+        _bat_note_file(core, st)
     st.emit(("@" if echo_off else "") + core)
     return None
+
+
+_BAT_WRITE_RX = re.compile(r'(?is)^(?:echo[ .]|set\s*/p\s+"?[^=]+=)(?P<t>.*?)\s*(?:<\s*nul\s*)?(?:1)?(?P<app>>>?)\s*'
+                           r'"?(?P<p>[^"|&<>\r\n]+?\.(?:vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|sct))"?(?=\s|\||$)')
+
+
+def _bat_note_file(core: str, st: _BatState) -> None:
+    """Remember script text written with ``echo ... > x.vbs`` / ``set /p x="..." <nul > x.vbs``."""
+    m = _BAT_WRITE_RX.match(_bat_unph(core).strip())
+    if not m or len(st.files) >= 32:
+        return
+    text = m.group("t").strip()
+    if core.lower().startswith("set") and len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    text = text.replace("\r", "")
+    if not text.strip():
+        return
+    path = m.group("p").strip()
+    for i, (p, old) in enumerate(st.files):
+        if p.lower() == path.lower():
+            st.files[i] = (p, (old + "\n" + text) if m.group("app") == ">>" else text)
+            return
+    st.files.append((path, text))
 
 
 _BAT_STDIN_RX = re.compile(
@@ -868,6 +931,16 @@ def _bat_logical_lines(text: str) -> list[str]:
     return out
 
 
+_BAT_CMDLINE_RX = re.compile(r'(?is)^\s*"?(?:[\w:\\. ()-]*\\)?cmd(?:\.exe)?"?\s*(?:/[a-z](?::\w+)?\s*)*?/[ck]\b')
+
+
+def bat_is_cmdline(text: str) -> bool:
+    """A single ``cmd /c ...`` process command line (e.g. captured from WScript.Shell.Run),
+    which cmd parses as one command line, not as a batch file."""
+    t = text.strip()
+    return "\n" not in t and bool(_BAT_CMDLINE_RX.match(t))
+
+
 def _bat_run(text: str, cmdline_mode: bool = False, script_size: int | None = None) -> _BatState:
     st = _BatState(cmdline_mode=cmdline_mode)
     # %~z0 is the script's own size (anti-analysis: "if %~z0 lss N exit /b")
@@ -891,7 +964,8 @@ def _bat_run(text: str, cmdline_mode: bool = False, script_size: int | None = No
         if re.match(r"(?is)\s*@?\s*if\b", line) and _BAT_SANDBOX_VARS.search(line):
             st.env_branch = True
         target = None
-        for cmd in _bat_split_commands(expanded):
+        cmds = [expanded] if (cmdline_mode and _BAT_CMDLINE_RX.match(expanded)) else _bat_split_commands(expanded)
+        for cmd in cmds:
             target = _bat_exec(cmd, st)
             if target:
                 break
@@ -1025,7 +1099,7 @@ def _eng_bat_expander(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
     if not text.strip() or len(text) > LIMITS["max_regex_input"]:
         return None
     t0 = time.time()
-    st = _bat_run(text, script_size=layer.size)
+    st = _bat_run(text, cmdline_mode=bat_is_cmdline(text), script_size=layer.size)
     fps = bat_fingerprint(text)
     if fps:
         st.tech(fps[0]["technique"])
@@ -1039,6 +1113,14 @@ def _eng_bat_expander(ctx: AnalysisContext, layer: Layer) -> list[Child] | None:
                               source=layer.label(), note="; ".join(st.notes)[:500],
                               meta={"techniques": list(st.techniques), "fingerprints": meta_fp,
                                     "tags": ["anti-sandbox"] if st.notes else []}))
+    for path, body in st.files:
+        data = body.encode("utf-8")
+        if len(body.strip()) >= 8 and not _bat_seen(ctx, layer, data):
+            ext = path.rsplit(".", 1)[-1].lower()
+            children.append(Child(data=data, technique="Script file written by the batch (echo/set /p > file)",
+                                  engine="bat-expander", kind="script",
+                                  name=_bat_ntpath.basename(path)[:80], source=f"{layer.label()} -> {path}",
+                                  meta={"written_path": path, "written_ext": ext}))
     for ps in st.ps_extra:
         data = ps.encode("utf-8")
         if not _bat_seen(ctx, layer, data):
@@ -1193,3 +1275,17 @@ def _st_bat_state_machine() -> None:
     assert "echo hello" not in st.out, st.out
     kids = _bat_ps_children(['"%~$PATH:P" -w 1 -noni -e ' + "QQBCAEMA" * 8])
     assert kids and kids[0].startswith("powershell.exe -w 1 -noni -e "), kids
+
+
+@selftest("batch: cmd /V/D/c command line, same-line vars, set /p written script file", "scripts")
+def _st_bat_cmdline_write() -> None:
+    line = ('cmd /V/D/c "set E=.vb&&set B= m = ^"WScQQript.EcQQho^": GetObject(m)&&set Q=QQ&&'
+            'set/p z="%B:QQ=%"<nul > %Public%\\hello%E%s|start cmd /c start %Public%\\hello%E%s"')
+    assert bat_is_cmdline(line) and not bat_is_cmdline("@echo off\necho hello\n")
+    st = _bat_run(line, cmdline_mode=True)
+    assert st.files, st.out
+    path, body = st.files[0]
+    assert path.lower().endswith("\\users\\public\\hello.vbs") and "WScript.Echo" in body, st.files
+    assert "GetObject(m)" in body, body
+    # a '(' inside an argument is not a block: && after it still splits
+    assert "echo hello" in bat_expand("@echo off\nset v=a(b&&echo hello\n"), bat_expand("set v=a(b&&echo hello\n")

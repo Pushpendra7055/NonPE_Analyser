@@ -4,6 +4,8 @@
 #
 # Extracted URLs/domains/IPs are IOCs only: they are NEVER fetched or resolved.
 
+import itertools
+
 #: TLDs accepted for bare domains (ccTLDs + common/abused gTLDs).  TLDs that clash
 #: with code members or file extensions (".name", ".run", ".py", ".sh", ".ps",
 #: ".zip", ".mov", ...) are only accepted when the domain is the host of a URL.
@@ -182,11 +184,42 @@ def _ioc_clean_url(u: str) -> str:
         u = u[:-1]
     u = re.sub(r"(?i)^h(?:xx|tt)p", "http", u)
     u = re.sub(r"(?i)^fxp", "ftp", u)
+    m = re.match(r"(?i)^([a-z][a-z0-9+.\-]*)://", u)
+    if m:                                    # scheme is case-insensitive: hTtPs:// == https://
+        u = m.group(1).lower() + u[m.end(1):]
     for cut in ("'+'", '"+"', "'&'", '"&"', "&quot;", "%27", "'", '"'):
         idx = u.find(cut)
         if idx > 8:
             u = u[:idx]
     return u
+
+
+#: XML / schema namespace hosts: identifiers inside markup (XAML, OOXML, SVG), never contacted
+_IOC_NAMESPACE_HOSTS = {"schemas.microsoft.com", "schemas.openxmlformats.org", "www.w3.org", "w3.org",
+                        "purl.org", "ns.adobe.com", "schemas.xmlsoap.org", "schemas.android.com"}
+
+
+def _ioc_namespace_url(url: str, host: str) -> bool:
+    """True for XML namespace / schema identifiers such as the XAML presentation namespace."""
+    if host not in _IOC_NAMESPACE_HOSTS:
+        return False
+    return "?" not in url and not re.search(r"(?i)\.(?:exe|dll|ps1|vbs|js|hta|zip|msi|bat|cmd|txt|bin)$", url)
+
+
+_IOC_CONCAT_RX = re.compile(r"(\"[^\"\r\n]{0,400}\"|'[^'\r\n]{0,400}')(?:\s*[+&]\s*(\"[^\"\r\n]{0,400}\"|'[^'\r\n]{0,400}'))+")
+
+
+def ioc_join_concat(text: str) -> str:
+    """Join adjacent string-literal concatenations (``"htt" + "ps://a" & "b.test"``) so URLs that
+    a decoder left as concatenation fragments become plain text.  Returns ``text`` unchanged
+    when nothing is joined."""
+    if "+" not in text and "&" not in text:
+        return text
+
+    def join(m: re.Match) -> str:
+        parts = re.findall(r"\"([^\"\r\n]*)\"|'([^'\r\n]*)'", m.group(0))
+        return '"' + "".join(a or b for a, b in parts) + '"'
+    return _IOC_CONCAT_RX.sub(join, text[: LIMITS["max_regex_input"]])
 
 
 def _ioc_host_of(url: str) -> str:
@@ -249,8 +282,12 @@ def _ioc_scan(text: str) -> Iterator[tuple[str, str, str]]:
         host = _ioc_host_of(u)
         if not host or len(u) < 10:
             continue
+        # a host without a dot is a string-building leftover ("https://" + "off..."), not an
+        # indicator - except localhost / IP literals
         if not (_ioc_valid_ipv4(host) or ":" in host or _ioc_valid_domain(host, from_url=True)
-                or re.fullmatch(r"[a-z0-9\-]{1,63}", host)):
+                or host == "localhost"):
+            continue
+        if _ioc_namespace_url(u, host):
             continue
         url_spans.append((m.start(), m.start() + len(u)))
         c = _ioc_ctx(t, m.start(), m.end())
@@ -377,7 +414,13 @@ def extract_iocs_text(text: str, source: str = "") -> list[dict]:
     Accepts defanged input (``hxxp``, ``[.]``); values are returned refanged.
     """
     out: dict[tuple[str, str], dict] = {}
-    for typ, val, c in _ioc_scan(text or ""):
+    text = text or ""
+    joined = ioc_join_concat(text)
+    scans: Iterable[tuple[str, str, str]] = _ioc_scan(text)
+    if joined != text:
+        scans = itertools.chain(scans, ((t, v, c) for t, v, c in _ioc_scan(joined)
+                                        if t in ("url", "domain", "ip", "c2_channel", "email")))
+    for typ, val, c in scans:
         val = val.strip().strip("'\"`<>()[]{},;")
         if not val:
             continue
@@ -476,21 +519,72 @@ def verified_iocs(ctx_or_report: Any) -> list[dict]:
     return [i for i in items if ioc_is_verified(ctx_or_report, i.get("type", ""), i.get("value", ""))]
 
 
+_IOC_RUNS = re.compile(r"([^\w\r\n])\1{255,}")
+#: certificate-authority / CRL / OCSP / timestamp / public DNS-over-HTTPS infrastructure that
+#: every signed PE or TLS library carries as strings
+_IOC_INFRA_SUFFIXES = ("entrust.net", "sectigo.com", "digicert.com", "globalsign.com", "globalsign.net",
+                       "verisign.com", "symcb.com", "symcd.com", "thawte.com", "geotrust.com", "usertrust.com",
+                       "comodoca.com", "comodo.com", "letsencrypt.org", "lencr.org", "icpbrasil.gov.br",
+                       "quad9.net", "cloudflare-dns.com", "opendns.com", "dns.google", "postsignum.cz",
+                       "postsignum.eu", "certigna.fr", "dhimyotis.com", "securetrust.com", "xrampsecurity.com",
+                       "swisssign.com", "swisssign.net", "certicamara.com", "catcert.net", "accv.es", "fnmt.es",
+                       "d-trust.net", "quovadisglobal.com", "oati.net", "oaticerts.com", "firmaprofesional.com",
+                       "camerfirma.com", "ancert.com", "acabogacia.org", "echoworx.com", "ncdc.gov.sa",
+                       "defence.gov.au", "appliedprivacy.net", "godaddy.com", "starfieldtech.com",
+                       "amazontrust.com", "pki.goog", "identrust.com", "buypass.com", "trustwave.com",
+                       "certum.pl", "ssl.com", "actalis.it", "harica.gr", "e-szigno.hu", "microsoft.com",
+                       "windowsupdate.com", "openssl.org", "apache.org")
+_IOC_INFRA_IPS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+                  "208.67.222.222", "208.67.220.220", "2001:4860:4860::8888", "2001:4860:4860::8844",
+                  "2606:4700:4700::1111", "2606:4700:4700::1001", "2620:fe::fe", "2620:fe::9",
+                  "2620:119:35::35", "2620:119:53::53"}
+
+
+def _ioc_infra_noise(typ: str, value: str) -> bool:
+    """True for CA / CRL / OCSP / DoH infrastructure strings inside binaries."""
+    v = value.lower()
+    if typ == "ip":
+        return v in _IOC_INFRA_IPS
+    if typ not in ("url", "domain"):
+        return False
+    host = _ioc_host_of(v) if typ == "url" else v
+    if re.match(r"(?:crl\d?|ocsp|crt|cacerts?|aia|pki|timestamp)\.", host):
+        return True
+    return any(host == d or host.endswith("." + d) for d in _IOC_INFRA_SUFFIXES)
+
+
+def _ioc_compact(text: str) -> str:
+    """Large padded layers: collapse long runs of one punctuation char and drop duplicate /
+    punctuation-only lines before scanning (IOCs appear once anyway)."""
+    t = _IOC_RUNS.sub(lambda m: m.group(1) * 8, text[: 4 * LIMITS["max_regex_input"]])
+    seen: dict[str, None] = {}
+    for line in t.splitlines():
+        s = line.strip()
+        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
+            seen[s] = None
+    return "\n".join(seen)
+
+
 @ioc_extractor("text-iocs", priority=50)
 def _ioc_layer_extractor(ctx: AnalysisContext, layer: Layer) -> None:
     """Extract IOCs from every textual layer (and strings of binary layers), with provenance."""
     if layer.kind in _IOC_SKIP_KINDS:
         return
-    if layer.kind in _IOC_STRINGS_KINDS:
+    binary = layer.kind in _IOC_STRINGS_KINDS
+    if binary:
         text = _ioc_strings(layer.data)
         allowed = {"url", "domain", "ip", "email", "registry", "mutex", "user_agent", "wallet",
                    "c2_channel", "path", "task"}
     else:
         text = layer.text
         allowed = set(IOC_TYPES)
+    if len(text) > (1 << 20):
+        text = _ioc_compact(text)
     verified = layer_verified_local(ctx, layer)
     source = layer.label() + ("" if verified else " (AI-proposed, unverified)")
     for ioc in extract_iocs_text(text, source):
+        if binary and _ioc_infra_noise(ioc["type"], ioc["value"]):
+            continue                       # PKI / CRL / OCSP / public-DNS strings of a PE
         if ioc["type"] in allowed:
             added = ctx.add_ioc(ioc["type"], ioc["value"], source, ioc.get("context", ""))
             if added is not None:
@@ -582,5 +676,37 @@ def _st_ioc_provenance() -> None:
         finally:
             REG.services.clear()
             REG.services.update(saved)
+    finally:
+        ctx.cleanup()
+
+
+@selftest("ioc: concatenated URLs, IPv4 URLs, dotless hosts, XML namespaces, scheme case", "ioc")
+def _st_ioc_concat() -> None:
+    def vals(text: str, typ: str) -> set[str]:
+        return {i["value"] for i in extract_iocs_text(text) if i["type"] == typ}
+    assert "https://cdn.example.test/a.ps1" in vals('u = "htt" + "ps://cdn.exa" & "mple.test/a.ps1"', "url")
+    assert "http://198.51.100.7/x/y.bin" in vals("$u='http://198.51.100.7/x/y.bin'", "url")
+    assert "198.51.100.7" in vals("$u='http://198.51.100.7/x/y.bin'", "ip")
+    assert not vals('$u = "https://" + $h; $v = "https://off"', "url"), vals('$v = "https://off"', "url")
+    assert vals("http://localhost/x", "url")
+    x = '<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><TextBlock/></Window>'
+    assert not vals(x, "url") and not vals(x, "domain"), (vals(x, "url"), vals(x, "domain"))
+    assert vals('GetObject("script:hTtPs://cdn.example.test/g1")', "url") == {"https://cdn.example.test/g1"}
+
+
+@selftest("ioc: PKI/DoH strings of binaries suppressed, padded text compacted", "ioc")
+def _st_ioc_infra() -> None:
+    assert _ioc_infra_noise("url", "http://crl.sectigo.com/x.crl") and _ioc_infra_noise("ip", "8.8.8.8")
+    assert _ioc_infra_noise("domain", "ocsp.example.test") and not _ioc_infra_noise("domain", "cdn.example.test")
+    pad = ":" * 3_000_000 + "\nu = \"https://cdn.example.test/a\"\n" + ("x = 1\n" * 200_000)
+    c = _ioc_compact(pad)
+    assert len(c) < 1000 and "https://cdn.example.test/a" in c, len(c)
+    ctx = AnalysisContext(b"x", "p.bin")
+    try:
+        lyr = ctx.add_layer(b"MZ\x00\x00http://crl.sectigo.com/r.crl\x00\x00http://cdn.example.test/p.bin\x00")
+        lyr.kind = "pe"
+        _ioc_layer_extractor(ctx, lyr)
+        vals = {i.value for i in ctx.iocs.values()}
+        assert "http://cdn.example.test/p.bin" in vals and not any("sectigo" in v for v in vals), vals
     finally:
         ctx.cleanup()
