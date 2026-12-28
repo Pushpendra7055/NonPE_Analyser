@@ -83,7 +83,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 
 APP_NAME = "NonPE Analyser"
 APP_SLUG = "NonPE_Analyser"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 SCRIPT_PATH = Path(__file__).resolve()
@@ -851,6 +851,10 @@ class AnalysisContext:
         value = refang((value or "").strip()).strip("'\"`<>()[]{},;")
         if not value or len(value) > 2048 or ioc_type not in IOC_TYPES:
             return None
+        if ioc_type == "url":
+            m = re.match(r"([A-Za-z][A-Za-z0-9+.-]{0,15}://)([^/?#]*)(.*)", value, re.S)
+            if m:  # scheme and host are case-insensitive: hTtPs://Host/x == https://host/x
+                value = m.group(1).lower() + m.group(2).lower() + m.group(3)
         norm = value.lower() if ioc_type in ("domain", "email", "hash", "ip", "lolbin") else value
         key = (ioc_type, norm)
         with self._lock:
@@ -19869,8 +19873,11 @@ def _ioc_compact(text: str) -> str:
     seen: dict[str, None] = {}
     for line in t.splitlines():
         s = line.strip()
-        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
-            seen[s] = None
+        if not s or s in seen or re.fullmatch(r"[\W_]{0,400}", s):
+            continue
+        if len(s) > 65536 and "://" not in s and "\\" not in s:
+            s = s[:4096] + " " + s[-4096:]  # huge literal without URL/path markers: keep the edges
+        seen[s] = None
     return "\n".join(seen)
 
 
@@ -20242,17 +20249,23 @@ def _vd_ioc_ok(ctx: AnalysisContext, ioc: IOC) -> bool:
 _VD_RUNS = re.compile(r"([^\w\r\n])\1{255,}")
 
 
-def vd_compact_text(text: str, threshold: int = 1 << 20) -> str:
+def vd_compact_text(text: str, threshold: int = 1 << 20, lang: str | None = None) -> str:
     """Large padded scripts: collapse runs of one punctuation/space character and drop
     duplicate or punctuation-only lines so regex rules see the code once (bounded)."""
     if len(text) <= threshold:
         return text
     t = _VD_RUNS.sub(lambda m: m.group(1) * 8, text[: 4 * LIMITS["max_regex_input"]])
+    drop_comments = lang in ("vbscript", "vbe", "vba")
     seen: dict[str, None] = {}
     for line in t.splitlines():
         s = line.strip()
-        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
-            seen[s] = None
+        if not s or s in seen or re.fullmatch(r"[\W_]{0,400}", s):
+            continue
+        if drop_comments and (s[0] == "'" or s[:4].lower() == "rem "):
+            continue  # VBScript comment padding never executes
+        if len(s) > 65536:  # huge literal (padding / blob): API calls live at its edges
+            s = s[:4096] + " \u2026 " + s[-4096:]
+        seen[s] = None
     return "\n".join(seen)[: LIMITS["max_regex_input"]]
 
 
@@ -20264,7 +20277,7 @@ def _vd_layer_texts(ctx: AnalysisContext) -> Iterator[tuple[Layer, str]]:
             continue
         if lyr.kind == "script" or (lyr.kind in ("rtf", "eml", "flatopc") and lyr.size < 8 * 1024 * 1024):
             if lyr.id not in cache:
-                cache[lyr.id] = vd_compact_text(lyr.text)[: LIMITS["max_regex_input"]]
+                cache[lyr.id] = vd_compact_text(lyr.text, lang=lyr.lang)[: LIMITS["max_regex_input"]]
             yield lyr, cache[lyr.id]
 
 
@@ -20686,6 +20699,8 @@ def _vd_family(ctx: AnalysisContext, verdict: str) -> str | None:
                  "wsf": "WSF", "xlm": "Excel 4.0 macro"}.get(lang or "", "Script")
     if root and root.kind in ("ole", "ooxml", "rtf", "flatopc") and lang in ("vba", "xlm", None):
         lang_name = "Office macro"
+    if (ctx.document or {}).get("msi"):
+        lang_name = "Windows Installer (MSI)"
     if "reflective_load" in keys:
         role = "loader"
     elif "executable_payload" in keys or ("file_write" in keys and "download_cradle" not in keys):

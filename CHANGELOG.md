@@ -3,6 +3,13 @@
 All notable changes to NonPE Analyser are documented here (Keep a Changelog format,
 semantic versioning).
 
+## [1.1.2] - 2026-12-28
+### Fixed
+- MSI samples get the family label "Generic Windows Installer (MSI) dropper".
+- URL IOCs are normalised (scheme and host lowercased), so `hTtPs://Host/x` is not listed twice.
+- Very large padded scripts are faster (19 MB sample: 170 s to 112 s): VBScript comment
+  padding is skipped by behaviour rules and huge literals are scanned at their edges only.
+
 ## [1.1.1] - 2026-12-28
 ### Changed
 - Windows only for now: Linux/macOS code paths, `install.sh`/`start.sh` and the Ubuntu CI jobs

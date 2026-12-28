@@ -218,17 +218,23 @@ def _vd_ioc_ok(ctx: AnalysisContext, ioc: IOC) -> bool:
 _VD_RUNS = re.compile(r"([^\w\r\n])\1{255,}")
 
 
-def vd_compact_text(text: str, threshold: int = 1 << 20) -> str:
+def vd_compact_text(text: str, threshold: int = 1 << 20, lang: str | None = None) -> str:
     """Large padded scripts: collapse runs of one punctuation/space character and drop
     duplicate or punctuation-only lines so regex rules see the code once (bounded)."""
     if len(text) <= threshold:
         return text
     t = _VD_RUNS.sub(lambda m: m.group(1) * 8, text[: 4 * LIMITS["max_regex_input"]])
+    drop_comments = lang in ("vbscript", "vbe", "vba")
     seen: dict[str, None] = {}
     for line in t.splitlines():
         s = line.strip()
-        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
-            seen[s] = None
+        if not s or s in seen or re.fullmatch(r"[\W_]{0,400}", s):
+            continue
+        if drop_comments and (s[0] == "'" or s[:4].lower() == "rem "):
+            continue  # VBScript comment padding never executes
+        if len(s) > 65536:  # huge literal (padding / blob): API calls live at its edges
+            s = s[:4096] + " \u2026 " + s[-4096:]
+        seen[s] = None
     return "\n".join(seen)[: LIMITS["max_regex_input"]]
 
 
@@ -240,7 +246,7 @@ def _vd_layer_texts(ctx: AnalysisContext) -> Iterator[tuple[Layer, str]]:
             continue
         if lyr.kind == "script" or (lyr.kind in ("rtf", "eml", "flatopc") and lyr.size < 8 * 1024 * 1024):
             if lyr.id not in cache:
-                cache[lyr.id] = vd_compact_text(lyr.text)[: LIMITS["max_regex_input"]]
+                cache[lyr.id] = vd_compact_text(lyr.text, lang=lyr.lang)[: LIMITS["max_regex_input"]]
             yield lyr, cache[lyr.id]
 
 
@@ -662,6 +668,8 @@ def _vd_family(ctx: AnalysisContext, verdict: str) -> str | None:
                  "wsf": "WSF", "xlm": "Excel 4.0 macro"}.get(lang or "", "Script")
     if root and root.kind in ("ole", "ooxml", "rtf", "flatopc") and lang in ("vba", "xlm", None):
         lang_name = "Office macro"
+    if (ctx.document or {}).get("msi"):
+        lang_name = "Windows Installer (MSI)"
     if "reflective_load" in keys:
         role = "loader"
     elif "executable_payload" in keys or ("file_write" in keys and "download_cradle" not in keys):

@@ -560,8 +560,11 @@ def _ioc_compact(text: str) -> str:
     seen: dict[str, None] = {}
     for line in t.splitlines():
         s = line.strip()
-        if s and not re.fullmatch(r"[\W_]{0,400}", s) and s not in seen:
-            seen[s] = None
+        if not s or s in seen or re.fullmatch(r"[\W_]{0,400}", s):
+            continue
+        if len(s) > 65536 and "://" not in s and "\\" not in s:
+            s = s[:4096] + " " + s[-4096:]  # huge literal without URL/path markers: keep the edges
+        seen[s] = None
     return "\n".join(seen)
 
 

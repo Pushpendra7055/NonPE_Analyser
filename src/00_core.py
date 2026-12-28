@@ -82,7 +82,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 
 APP_NAME = "NonPE Analyser"
 APP_SLUG = "NonPE_Analyser"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 SCRIPT_PATH = Path(__file__).resolve()
@@ -850,6 +850,10 @@ class AnalysisContext:
         value = refang((value or "").strip()).strip("'\"`<>()[]{},;")
         if not value or len(value) > 2048 or ioc_type not in IOC_TYPES:
             return None
+        if ioc_type == "url":
+            m = re.match(r"([A-Za-z][A-Za-z0-9+.-]{0,15}://)([^/?#]*)(.*)", value, re.S)
+            if m:  # scheme and host are case-insensitive: hTtPs://Host/x == https://host/x
+                value = m.group(1).lower() + m.group(2).lower() + m.group(3)
         norm = value.lower() if ioc_type in ("domain", "email", "hash", "ip", "lolbin") else value
         key = (ioc_type, norm)
         with self._lock:
