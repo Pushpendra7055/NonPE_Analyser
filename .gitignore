@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# NonPE Analyser data (never commit samples, payloads, tokens, keys, logs)
+NonPE_Analyser_data/
+data/
+*.sqlite
+*.sqlite3
+*.db
+samples/
+payloads/
+logs/
+*.log
+reports/
+config.json
+keys/
+*.token
+*.tokens
+tokens.json
+.env
+.env.*
+*.pem
+*.key
+
+# Optional tool installs
+tools/cyberchef/node_modules/
+node_modules/
+
+# Playwright / test output
+test-results/
+playwright-report/
+tests/_out/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

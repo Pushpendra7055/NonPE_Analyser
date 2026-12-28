@@ -1,0 +1,40 @@
+{
+  "id": "bat-substring-obfuscation",
+  "name": "BAT substring obfuscation",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "Batch %var:~x,y% substring obfuscation (Dosfuscation)",
+  "description": "Commands are assembled one character at a time from %var:~offset,length% substrings of an alphabet variable. The pure-Python batch expander resolves them without running cmd.exe.",
+  "tags": [
+    "batch",
+    "dosfuscation",
+    "substring"
+  ],
+  "attack": [
+    "T1059.003",
+    "T1027"
+  ],
+  "languages": [
+    "batch",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?:%[\\w#$@]{1,30}:~-?\\d{1,4},-?\\d{1,4}%){4}"
+    ]
+  },
+  "steps": [
+    {
+      "op": "bat_expand"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

@@ -1,0 +1,55 @@
+{
+  "id": "ps-encodedcommand",
+  "name": "PowerShell -EncodedCommand",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "PowerShell -EncodedCommand (Base64 UTF-16LE)",
+  "description": "powershell.exe accepts any unambiguous prefix of -EncodedCommand (-e, -en, -enc, -ec...) followed by Base64 of the UTF-16LE script text.",
+  "tags": [
+    "powershell",
+    "base64",
+    "utf16le"
+  ],
+  "attack": [
+    "T1059.001",
+    "T1027",
+    "T1140"
+  ],
+  "languages": [
+    "powershell",
+    "batch",
+    "text",
+    "vbscript",
+    "jscript",
+    "hta",
+    "wsf",
+    "vba"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)(?<![\\w-])-e[a-z]{0,14}\\s{1,10}['\\\"]?[A-Za-z0-9+/]{20,}={0,2}"
+    ]
+  },
+  "steps": [
+    {
+      "op": "regex_extract",
+      "pattern": "(?i)(?<![\\w-])-e[a-z]{0,14}\\s{1,10}['\\\"]?([A-Za-z0-9+/]{20,}={0,2})",
+      "group": 1
+    },
+    {
+      "op": "b64"
+    },
+    {
+      "op": "utf16le"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

@@ -1,0 +1,45 @@
+{
+  "id": "vbe-decode",
+  "name": "VBE / JSE script encoding",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "Windows Script Encoder (VBE/JSE) encoded script",
+  "description": "screnc.exe encodes VBScript/JScript between #@~^XXXXXX== and XXXXXX==^#~@ with a fixed substitution table; the decode is deterministic.",
+  "tags": [
+    "vbscript",
+    "vbe",
+    "screnc"
+  ],
+  "attack": [
+    "T1059.005",
+    "T1027"
+  ],
+  "languages": [
+    "vbe",
+    "jse",
+    "vbscript",
+    "jscript",
+    "hta",
+    "wsf",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "#@~\\^[A-Za-z0-9+/]{6}=="
+    ]
+  },
+  "steps": [
+    {
+      "op": "vbe_decode"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

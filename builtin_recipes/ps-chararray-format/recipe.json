@@ -1,0 +1,43 @@
+{
+  "id": "ps-chararray-format",
+  "name": "PowerShell char-array / format-string",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "PowerShell [char] array and -f format-string obfuscation",
+  "description": "Strings are rebuilt at run time from [char] code arrays joined with -join, or from '{1}{0}' -f reordering. The PowerShell simplifier folds them back to literals.",
+  "tags": [
+    "powershell",
+    "char-array",
+    "format-string",
+    "invoke-obfuscation"
+  ],
+  "attack": [
+    "T1059.001",
+    "T1027"
+  ],
+  "languages": [
+    "powershell",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_any": [
+      "(?i)\\[char\\]\\s{0,3}\\(?\\s{0,3}\\d{2,3}",
+      "(?i)['\\\"][^'\\\"]{0,200}\\{\\d{1,3}\\}[^'\\\"]{0,200}\\{\\d{1,3}\\}[^'\\\"]{0,200}['\\\"]\\s{0,3}-f\\b",
+      "(?i)\\[char\\[\\]\\]\\s{0,3}\\(\\s{0,3}\\d{1,3}\\s{0,3},"
+    ]
+  },
+  "steps": [
+    {
+      "op": "ps_simplify"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

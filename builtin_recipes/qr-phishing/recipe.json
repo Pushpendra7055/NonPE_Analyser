@@ -1,0 +1,37 @@
+{
+  "id": "qr-phishing",
+  "name": "PDF/Office QR phishing",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "QR-code phishing (quishing) link in a document",
+  "description": "A QR code in a PDF/Office document or image encodes a URL (often a credential-harvest page) so the victim opens it on a phone, outside corporate URL filtering.",
+  "tags": [
+    "qr",
+    "quishing",
+    "phishing"
+  ],
+  "attack": [
+    "T1566.001",
+    "T1566.002"
+  ],
+  "languages": [],
+  "fingerprint": {
+    "doc_all": [
+      "(?im)^qr\\.value=\\s{0,3}(?:https?|hxxps?)://"
+    ],
+    "doc_any": [
+      "(?im)^qr\\.traits=.",
+      "(?im)^qr\\.class=(?:url|phish)"
+    ]
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

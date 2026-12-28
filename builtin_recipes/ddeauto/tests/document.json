@@ -1,0 +1,10 @@
+{
+  "document": {
+    "dde": [
+      {
+        "field": "DDEAUTO cmd.exe \"/k echo hello\"",
+        "location": "word/document.xml"
+      }
+    ]
+  }
+}

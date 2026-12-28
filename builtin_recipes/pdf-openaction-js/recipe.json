@@ -1,0 +1,39 @@
+{
+  "id": "pdf-openaction-js",
+  "name": "PDF OpenAction JavaScript",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "PDF /OpenAction running JavaScript on open",
+  "description": "The PDF catalog's /OpenAction (or /AA) points to a JavaScript action, so the script runs as soon as the reader opens the file.",
+  "tags": [
+    "pdf",
+    "javascript",
+    "openaction"
+  ],
+  "attack": [
+    "T1204.002",
+    "T1059.007"
+  ],
+  "languages": [],
+  "fingerprint": {
+    "regex_all": [
+      "/OpenAction\\b",
+      "/(?:JS|JavaScript)\\b"
+    ],
+    "doc_all": [
+      "(?im)^pdf\\.keywords\\./?OpenAction=[1-9]",
+      "(?im)^pdf\\.keywords\\./?(?:JS|JavaScript)=[1-9]"
+    ],
+    "combine": "any"
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

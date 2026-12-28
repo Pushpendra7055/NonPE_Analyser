@@ -1,0 +1,11 @@
+{
+  "match": false,
+  "document": {
+    "macros": [
+      {
+        "name": "Module1",
+        "stomped": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "id": "ps-b64-gzip-iex",
+  "name": "PowerShell Base64 + GZip + IEX",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "PowerShell Base64 + GZip decompression run with IEX",
+  "description": "The payload is GZip-compressed, Base64-encoded, wrapped in a MemoryStream + IO.Compression.GzipStream + StreamReader and executed with IEX / Invoke-Expression.",
+  "tags": [
+    "powershell",
+    "base64",
+    "gzip",
+    "iex"
+  ],
+  "attack": [
+    "T1059.001",
+    "T1027",
+    "T1140"
+  ],
+  "languages": [
+    "powershell",
+    "text",
+    "batch"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)FromBase64String\\s{0,5}\\(",
+      "(?i)GzipStream",
+      "(?i)\\b(?:iex|Invoke-Expression)\\b|\\.Invoke\\(|\\|\\s{0,3}&"
+    ]
+  },
+  "steps": [
+    {
+      "op": "regex_extract",
+      "pattern": "(?i)FromBase64String\\s{0,5}\\(\\s{0,5}['\\\"]([A-Za-z0-9+/=\\s]{16,})['\\\"]",
+      "group": 1
+    },
+    {
+      "op": "b64"
+    },
+    {
+      "op": "gunzip"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

@@ -1,0 +1,52 @@
+{
+  "id": "lnk-embedded-powershell",
+  "name": "LNK with embedded PowerShell",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "Shortcut (LNK) launching an encoded PowerShell command",
+  "description": "A .lnk shortcut whose command-line arguments (UTF-16LE StringData) run powershell with -EncodedCommand. Removing the UTF-16 nulls exposes the argument, which decodes as Base64 UTF-16LE.",
+  "tags": [
+    "lnk",
+    "powershell",
+    "base64"
+  ],
+  "attack": [
+    "T1204.002",
+    "T1059.001",
+    "T1027"
+  ],
+  "languages": [
+    "lnk"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)powershell",
+      "(?i)(?<![\\w-])-e[a-z]{0,14}\\s{1,10}['\\\"]?[A-Za-z0-9+/]{20,}={0,2}"
+    ]
+  },
+  "steps": [
+    {
+      "op": "strip_nulls"
+    },
+    {
+      "op": "regex_extract",
+      "pattern": "(?i)(?<![\\w-])-e[a-z]{0,14}\\s{1,10}['\\\"]?([A-Za-z0-9+/]{20,}={0,2})",
+      "group": 1
+    },
+    {
+      "op": "b64"
+    },
+    {
+      "op": "utf16le"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

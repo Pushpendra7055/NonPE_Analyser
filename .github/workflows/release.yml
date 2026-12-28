@@ -1,0 +1,39 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  source-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rebuild single script and verify vendored assets
+        run: |
+          python tools/build.py --out build/check/NonPE_Analyser.py
+          diff -q build/check/NonPE_Analyser.py NonPE_Analyser.py
+          python - <<'PY'
+          import hashlib, json, pathlib, sys
+          m = pathlib.Path("vendor/manifest.json")
+          if m.is_file():
+              for e in json.loads(m.read_text()).get("files", []):
+                  p = pathlib.Path("vendor") / e["path"]
+                  if hashlib.sha256(p.read_bytes()).hexdigest() != e["sha256"]:
+                      sys.exit(f"vendor hash mismatch: {p}")
+          PY
+      - name: Build source zip
+        run: |
+          NAME="NonPE-Analyser-${GITHUB_REF_NAME}"
+          git archive --format=zip --prefix="${NAME}/" -o "${NAME}.zip" HEAD
+          sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            NonPE-Analyser-*.zip
+            NonPE-Analyser-*.zip.sha256

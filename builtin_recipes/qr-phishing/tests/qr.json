@@ -1,0 +1,14 @@
+{
+  "document": {
+    "qr": [
+      {
+        "image_id": "img1",
+        "value": "hxxps://login[.]example[.]test/verify",
+        "class": "url",
+        "traits": [
+          "credential-harvest path"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+# NonPE Analyser - core dependencies (pinned). Windows wheels for CPython 3.11-3.13;
+# binary-refinery and red-black-tree-mod are pure-Python sdists (no C compiler needed).
+binary-refinery==0.11.3
+oletools==0.60.2
+pcodedmp==1.2.6
+XLMMacroDeobfuscator==0.2.7
+msoffcrypto-tool==6.1.2
+pikepdf==10.19.0
+PyMuPDF==2.3
+yara-python==4.5.4
+zxing-cpp==3.2.2
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+jsbeautifier==2.0.3
+pyzipper==0.4.0
+mini-racer==0.14.1
+extract-msg==0.60.0
+pycdlib==1.23.0
+py7zr==1.1.5
+pefile==2024.8.26
+ppdeep==20260221
+Pillow==13.0.0
+qrcode==8.3.1
+cryptography==51.0.1

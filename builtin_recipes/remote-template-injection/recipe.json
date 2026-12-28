@@ -1,0 +1,38 @@
+{
+  "id": "remote-template-injection",
+  "name": "Remote template injection",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "Office remote template injection",
+  "description": "settings.xml.rels (or document.xml.rels) references an attachedTemplate / oleObject with TargetMode=\"External\", so Word fetches a remote macro template when the document opens.",
+  "tags": [
+    "office",
+    "template-injection",
+    "remote"
+  ],
+  "attack": [
+    "T1221"
+  ],
+  "languages": [],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)relationships/(?:attachedTemplate|oleObject|frame|subDocument)",
+      "(?i)TargetMode\\s{0,3}=\\s{0,3}[\\\"']External[\\\"']"
+    ],
+    "doc_any": [
+      "(?im)^links\\.type=.{0,40}template",
+      "(?im)^structure\\.note=.{0,80}(?:remote|external) template"
+    ],
+    "combine": "any"
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

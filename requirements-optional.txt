@@ -1,0 +1,4 @@
+# NonPE Analyser - optional extras (each feature shows "unavailable" when missing)
+yara-x==1.25.0            # second YARA compiler for rule linting
+pytesseract==0.3.13       # OCR (also needs the Tesseract program)
+pyzbar==0.1.9             # extra QR/barcode fallback (Windows wheel bundles zbar)

@@ -1,0 +1,12 @@
+{
+  "document": {
+    "links": [
+      {
+        "display": "",
+        "target": "hxxp://example[.]test/t.dotm",
+        "type": "remote_template",
+        "location": "word/_rels/settings.xml.rels"
+      }
+    ]
+  }
+}

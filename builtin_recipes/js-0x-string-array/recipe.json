@@ -1,0 +1,45 @@
+{
+  "id": "js-0x-string-array",
+  "name": "JavaScript _0x string array",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "javascript-obfuscator _0x string array",
+  "description": "javascript-obfuscator moves every string literal into a (rotated) _0x array accessed through a decoder function. Emulating the script (no host bindings) recovers the eval'd code / executed commands.",
+  "tags": [
+    "jscript",
+    "javascript-obfuscator",
+    "_0x"
+  ],
+  "attack": [
+    "T1059.007",
+    "T1027"
+  ],
+  "languages": [
+    "jscript",
+    "jse",
+    "hta",
+    "wsf",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "\\b_0x[0-9a-f]{4,6}\\b",
+      "(?:var|let|const)\\s{1,5}_0x[0-9a-f]{4,6}\\s{0,3}=\\s{0,3}\\[|function\\s{1,5}_0x[0-9a-f]{4,6}\\s{0,3}\\("
+    ]
+  },
+  "steps": [
+    {
+      "op": "js_emulate",
+      "field": "auto"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

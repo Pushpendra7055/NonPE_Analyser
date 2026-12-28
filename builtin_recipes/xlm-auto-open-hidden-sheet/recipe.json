@@ -1,0 +1,45 @@
+{
+  "id": "xlm-auto-open-hidden-sheet",
+  "name": "XLM Auto_Open hidden sheet",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "Excel 4.0 (XLM) macro sheet with Auto_Open, hidden",
+  "description": "An Excel 4.0 macro sheet (usually hidden or very hidden) with an Auto_Open defined name runs formulas such as EXEC/CALL/REGISTER when the workbook opens.",
+  "tags": [
+    "xlm",
+    "excel4",
+    "auto_open",
+    "hidden-sheet"
+  ],
+  "attack": [
+    "T1137",
+    "T1059",
+    "T1564"
+  ],
+  "languages": [
+    "xlm",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)\\bAuto_Open\\b",
+      "(?i)=\\s{0,3}(?:EXEC|CALL|REGISTER|FORMULA(?:\\.FILL)?|RUN|HALT|GOTO|CHAR|URLDownloadToFileA)\\s{0,3}\\("
+    ],
+    "doc_all": [
+      "(?im)^(?:macros\\.type=xlm|xlm\\.)",
+      "(?i)auto_open",
+      "(?i)\\b(?:very ?hidden|veryhidden|hidden)\\b"
+    ],
+    "combine": "any"
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

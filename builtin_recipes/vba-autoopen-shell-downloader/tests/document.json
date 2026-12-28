@@ -1,0 +1,17 @@
+{
+  "document": {
+    "macros": [
+      {
+        "name": "Module1",
+        "type": "vba",
+        "triggers": [
+          "AutoOpen"
+        ],
+        "suspicious": [
+          "Shell",
+          "URLDownloadToFile"
+        ]
+      }
+    ]
+  }
+}

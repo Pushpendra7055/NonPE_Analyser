@@ -1,0 +1,48 @@
+{
+  "id": "js-eval-chain",
+  "name": "JavaScript eval chain",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "JavaScript eval / Function chain over an encoded string",
+  "description": "The next stage is an escaped / encoded string passed to eval() or new Function(), often nested several times. The emulator captures every eval'd string; the deepest one is the next layer.",
+  "tags": [
+    "jscript",
+    "eval"
+  ],
+  "attack": [
+    "T1059.007",
+    "T1027",
+    "T1140"
+  ],
+  "languages": [
+    "jscript",
+    "jse",
+    "hta",
+    "wsf"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "\\b(?:eval|Function)\\s{0,3}\\("
+    ],
+    "regex_any": [
+      "\\b(?:unescape|atob|decodeURIComponent|String\\.fromCharCode)\\s{0,3}\\(",
+      "\\\\x[0-9a-fA-F]{2}",
+      "%[0-9A-Fa-f]{2}%[0-9A-Fa-f]{2}"
+    ]
+  },
+  "steps": [
+    {
+      "op": "js_emulate",
+      "field": "evals"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

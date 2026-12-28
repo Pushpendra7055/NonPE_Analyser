@@ -1,0 +1,13 @@
+{
+  "match": false,
+  "document": {
+    "qr": [
+      {
+        "image_id": "img1",
+        "value": "hello",
+        "class": "text",
+        "traits": []
+      }
+    ]
+  }
+}

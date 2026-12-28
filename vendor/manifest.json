@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "policy": "Front-end code is our own and embedded in NonPE_Analyser.py. Vendored files are optional; each entry must come from the npm registry and record path, sha256, license, package, version and source. The server serves a vendored file only when service('vendor_assets') verifies its SHA256.",
+  "files": []
+}

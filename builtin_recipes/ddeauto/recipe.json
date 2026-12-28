@@ -1,0 +1,37 @@
+{
+  "id": "ddeauto",
+  "name": "DDEAUTO field",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "Office DDE / DDEAUTO field command execution",
+  "description": "A DDE or DDEAUTO field in a Word/Excel/RTF document launches a command (cmd, powershell) through Dynamic Data Exchange when the document is opened and the prompt accepted.",
+  "tags": [
+    "office",
+    "dde"
+  ],
+  "attack": [
+    "T1559.002"
+  ],
+  "languages": [],
+  "fingerprint": {
+    "regex_any": [
+      "(?i)\\bDDEAUTO\\b",
+      "(?i)<w:instrText[^>]{0,200}>\\s{0,10}DDE\\b",
+      "(?i)\\{\\\\\\*?\\\\?fldinst[^}]{0,100}\\bDDE(?:AUTO)?\\b"
+    ],
+    "doc_any": [
+      "(?im)^dde\\.field=."
+    ],
+    "combine": "any"
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

@@ -1,0 +1,6 @@
+@echo off
+set a=ec
+set b=ho
+set c= hel
+set d=lo
+call %a%%b%%c%%d%

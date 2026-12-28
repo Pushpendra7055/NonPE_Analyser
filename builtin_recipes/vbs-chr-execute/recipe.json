@@ -1,0 +1,44 @@
+{
+  "id": "vbs-chr-execute",
+  "name": "VBScript Chr() chain + Execute",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "VBScript Chr() concatenation executed with Execute",
+  "description": "The code is rebuilt from Chr()/ChrW() calls (often with arithmetic) and run with Execute / ExecuteGlobal / Eval. The VBScript emulator hooks Execute and returns the rebuilt code.",
+  "tags": [
+    "vbscript",
+    "chr"
+  ],
+  "attack": [
+    "T1059.005",
+    "T1027"
+  ],
+  "languages": [
+    "vbscript",
+    "vba",
+    "hta",
+    "wsf",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)(?:\\bChrW?\\s{0,3}\\(\\s{0,3}[\\d&Hh]{1,8}[^)]{0,20}\\)\\s{0,3}&\\s{0,3}){3}",
+      "(?i)\\b(?:Execute|ExecuteGlobal|Eval)\\b"
+    ]
+  },
+  "steps": [
+    {
+      "op": "vbs_emulate",
+      "field": "auto"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

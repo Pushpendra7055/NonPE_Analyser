@@ -1,0 +1,3 @@
+Auto_Open: Macro1!$A$1
+=EXEC("cmd /c echo hello")
+=HALT()

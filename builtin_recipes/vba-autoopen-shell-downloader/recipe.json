@@ -1,0 +1,50 @@
+{
+  "id": "vba-autoopen-shell-downloader",
+  "name": "VBA AutoOpen + Shell downloader",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "VBA auto-exec macro that downloads and executes a payload",
+  "description": "An auto-exec trigger (AutoOpen, Document_Open, Workbook_Open) runs code that downloads a file (URLDownloadToFile, XMLHTTP, WebClient) and executes it with Shell / WScript.Shell.Run.",
+  "tags": [
+    "vba",
+    "macro",
+    "downloader",
+    "autoexec"
+  ],
+  "attack": [
+    "T1137",
+    "T1204.002",
+    "T1105",
+    "T1059.005"
+  ],
+  "languages": [
+    "vba",
+    "vbscript",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?i)\\b(?:Auto_?Open|AutoExec|Document_Open|Workbook_Open|Auto_Close|Document_Close)\\b",
+      "(?i)\\b(?:Shell|CreateObject|ShellExecute|WScript\\.Shell)\\b|\\.(?:Run|Exec)\\b"
+    ],
+    "regex_any": [
+      "(?i)URLDownloadToFile|XMLHTTP|WinHttp|Net\\.WebClient|DownloadString|DownloadFile|Invoke-WebRequest|\\b(?:https?|hxxps?)://|powershell|bitsadmin|certutil"
+    ],
+    "doc_all": [
+      "(?im)^macros\\.triggers=.{0,40}(?:auto_?open|autoexec|document_open|workbook_open)",
+      "(?im)^macros\\.suspicious[.\\w]{0,30}=.{0,80}(?:shell|createobject|run|exec)",
+      "(?im)^macros\\.suspicious[.\\w]{0,30}=.{0,80}(?:urldownloadtofile|xmlhttp|winhttp|download|http|powershell)"
+    ],
+    "combine": "any"
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

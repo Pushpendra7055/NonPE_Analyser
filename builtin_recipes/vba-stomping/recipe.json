@@ -1,0 +1,33 @@
+{
+  "id": "vba-stomping",
+  "name": "VBA stomping",
+  "version": 1,
+  "status": "active",
+  "type": "detection",
+  "technique": "VBA stomping (p-code differs from source)",
+  "description": "The VBA source was removed or replaced while the compiled p-code still contains the real macro; Office runs the p-code. Detected by the documents section comparing p-code with source.",
+  "tags": [
+    "vba",
+    "stomping",
+    "evasion"
+  ],
+  "attack": [
+    "T1564.007",
+    "T1137"
+  ],
+  "languages": [],
+  "fingerprint": {
+    "doc_any": [
+      "(?im)^macros\\.stomped=true$"
+    ]
+  },
+  "steps": [],
+  "expect": {},
+  "confidence": 0.85,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}

@@ -1,0 +1,45 @@
+{
+  "id": "bat-set-call-chain",
+  "name": "BAT set/call chains",
+  "version": 1,
+  "status": "active",
+  "type": "decode",
+  "technique": "Batch set/call variable concatenation",
+  "description": "The command line is split over many set statements and re-assembled by concatenating %a%%b%%c% (or !delayed! variables), often through call.",
+  "tags": [
+    "batch",
+    "set",
+    "call"
+  ],
+  "attack": [
+    "T1059.003",
+    "T1027"
+  ],
+  "languages": [
+    "batch",
+    "text"
+  ],
+  "fingerprint": {
+    "regex_all": [
+      "(?im)^\\s{0,10}@?set\\s{1,5}\\\"?[\\w#$]{1,30}="
+    ],
+    "regex_any": [
+      "(?i)\\bcall\\s{1,5}%",
+      "(?:%[\\w#$]{1,30}%){3}",
+      "(?:![\\w#$]{1,30}!){3}"
+    ]
+  },
+  "steps": [
+    {
+      "op": "bat_expand"
+    }
+  ],
+  "expect": {},
+  "confidence": 0.9,
+  "provenance": {
+    "source": "builtin",
+    "author": "NonPE Analyser",
+    "date": "2026-12-27"
+  },
+  "schema": 1
+}
