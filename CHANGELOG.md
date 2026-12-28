@@ -3,7 +3,7 @@
 All notable changes to NonPE Analyser are documented here (Keep a Changelog format,
 semantic versioning).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-28
 ### Changed
 - Windows only for now: Linux/macOS code paths, `install.sh`/`start.sh` and the Ubuntu CI jobs
   were removed; the CLI exits with a message on other platforms.
